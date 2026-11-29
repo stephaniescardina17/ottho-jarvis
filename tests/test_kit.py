@@ -37,7 +37,7 @@ class TestDetection(unittest.TestCase):
     def test_detection_simulee(self):
         with tempfile.TemporaryDirectory() as d:
             data = Path(d) / "data"
-            (data / "profiles" / "clips").mkdir(parents=True)
+            (data / "profiles" / "social").mkdir(parents=True)
             (data / "config.yaml").write_text("model:\n  provider: openrouter\nmultiplex_profiles: true\n", encoding="utf-8")
             (data / ".env").write_text("API_SERVER_KEY=secret\n", encoding="utf-8")
             ps = "hermes-x\tghcr.io/nousresearch/hermes-agent:1\ntraefik-1\ttraefik:v3\nautre\tnginx\n"
@@ -54,7 +54,7 @@ class TestDetection(unittest.TestCase):
             h = r["hermes"][0]
             self.assertEqual(h["conteneur"], "hermes-x")
             self.assertEqual(h["reseaux"], ["reseau-h"])
-            self.assertEqual(h["profils"], ["default", "clips"])
+            self.assertEqual(h["profils"], ["default", "social"])
             self.assertTrue(h["multiplex"])
             self.assertEqual(h["fournisseur"], "openrouter")
             self.assertTrue(h["api_cle_presente"])

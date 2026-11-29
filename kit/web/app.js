@@ -24,15 +24,21 @@ const DEFAULT_CONFIG = {
 };
 let config = DEFAULT_CONFIG;
 // En ligne : /config.json (config + réglages enregistrés sur le serveur) ; en maquette : le fichier.
-let LIVE = false;
+let LIVE = false, profilLu = false;
 try {
   let r = await fetch("config.json", { cache: "no-store" });
   if (r.ok && (r.headers.get("content-type") || "").includes("json")) LIVE = true;
   else r = await fetch("jarvis.config.json", { cache: "no-store" });
-  if (r.ok) config = { ...DEFAULT_CONFIG, ...(await r.json()) };
+  if (r.ok) { config = { ...DEFAULT_CONFIG, ...(await r.json()) }; profilLu = true; }
 } catch {}
+// étapes sous la barre de chargement (preload.js) : profil lu, puis Hermes et Telegram (chargerDonnees)
+const signalerService = (nom, etat) => window.__chargement?.service?.(nom, etat);
+signalerService("profil", profilLu ? "ok" : "warn");
 const overrides = LIVE ? {} : store.get("jarvis.reglages", {});
 config = deepMerge(config, overrides);
+// nom affiché : même règle que generer.py (J.A.R.V.I.S. pour Jarvis), aussi dans la maquette sans config
+config.assistant = { ...config.assistant };
+config.assistant.affiche ||= /^jarvis$/i.test(config.assistant.nom || "") ? "J.A.R.V.I.S." : config.assistant.nom;
 // le préchargeur (preload.js) joue ses sons avant que la config arrive : il lit ce choix mémorisé
 const memoriserSons = () => { try { localStorage.setItem("jarvis-sons", config.sons === false ? "0" : "1"); } catch {} };
 memoriserSons();
@@ -89,6 +95,40 @@ function setState(s) {
 }
 setState("idle");
 
+/* Ressort amorti (masse 1) converti en courbe CSS linear() : il rebondit un peu puis se pose.
+   Sert aux onglets, à l'accordéon des projets et à son chevron. Sans linear() (vieux navigateur),
+   une courbe à léger dépassement. Animation réduite demandée : durée nulle. */
+const MOUVEMENT_REDUIT = matchMedia("(prefers-reduced-motion: reduce)");
+const LINEAR_OK = typeof CSS !== "undefined" && CSS.supports?.("transition-timing-function", "linear(0, 1)");
+function ressort(raideur, amorti) {
+  const cle = `${raideur}/${amorti}`;
+  ressort.cache ??= {};
+  if (!ressort.cache[cle]) {
+    const pas = 1 / 240, pts = [0];
+    let x = 0, v = 0;
+    for (let t = 0; t < 2; t += pas) {
+      v += (-raideur * (x - 1) - amorti * v) * pas;
+      x += v * pas;
+      pts.push(x);
+      if (Math.abs(x - 1) < 0.0008 && Math.abs(v) < 0.02) break;
+    }
+    const m = 48, ech = [];
+    for (let j = 0; j <= m; j++) ech.push(+pts[Math.round((j * (pts.length - 1)) / m)].toFixed(4));
+    ech[m] = 1;
+    ressort.cache[cle] = {
+      easing: LINEAR_OK ? `linear(${ech.join(", ")})` : "cubic-bezier(0.34, 1.3, 0.64, 1)",
+      duree: Math.round(pts.length * pas * 1000),
+    };
+  }
+  const r = ressort.cache[cle];
+  return MOUVEMENT_REDUIT.matches ? { ...r, duree: 0 } : r;
+}
+// courbes partagées avec styles.css (accordéon : marges, arrondis, chevron)
+for (const [nom, k, a] of [["og", 383, 24.3], ["chevron", 527, 33.1], ["onglet", 420, 27]]) {
+  const r = ressort(k, a);
+  document.documentElement.style.setProperty(`--ressort-${nom}`, `${r.duree}ms ${r.easing}`);
+}
+
 const NS = "http://www.w3.org/2000/svg";
 const svgEl = (nom, attrs = {}, parent) => {
   const e = document.createElementNS(NS, nom);
@@ -132,15 +172,18 @@ function chargerCouronne(duree = 1100) {
 }
 
 /* ================= Indicateurs d'état du VPS ================= */
-// seuil : à partir de cette valeur, l'indicateur passe en orange avec un triangle d'alerte
+// seuil : à partir de cette valeur, l'indicateur passe en orange avec un triangle d'alerte ;
+// critique : en rouge, et la jauge pulse
 const INDICS = [
-  { id: "cpu", libelle: "Processeur", unite: "%", coin: [-1, -1], seuil: 90, alerte: "processeur très chargé" },
-  { id: "memoire", libelle: "Mémoire", unite: "%", coin: [1, -1], seuil: 90, alerte: "mémoire presque pleine" },
-  { id: "disque", libelle: "Disque", unite: "%", coin: [-1, 1], seuil: 85, alerte: "disque presque plein" },
-  { id: "hermes_ms", libelle: "Réponse Hermes", unite: "ms", coin: [1, 1], max: 500, seuil: 1500, alerte: "Hermes répond lentement" },
+  { id: "cpu", libelle: "Processeur", unite: "%", coin: [-1, -1], seuil: 90, critique: 97, alerte: "processeur très chargé" },
+  { id: "memoire", libelle: "Mémoire", unite: "%", coin: [1, -1], seuil: 90, critique: 95, alerte: "mémoire presque pleine" },
+  { id: "disque", libelle: "Disque", unite: "%", coin: [-1, 1], seuil: 85, critique: 95, alerte: "disque presque plein" },
+  { id: "hermes_ms", libelle: "Réponse Hermes", unite: "ms", coin: [1, 1], max: 500, seuil: 1500, critique: 3000, alerte: "Hermes répond lentement" },
 ];
+const niveauIndic = (d, v) => (v == null ? "" : v >= d.critique ? "critique" : v >= d.seuil ? "alerte" : "");
 const info = $("#hud-info");
-const JAUGE = 46;   // longueur des jauges, en pixels
+// jauge à segments sous chaque valeur, dans un petit cadre à coins (façon compteur d'énergie)
+const JAUGE = 52, JAUGE_H = 7, SEGMENTS = 10;
 function dessinerIndicateurs() {
   const core = $("#core");
   const w = core.clientWidth, h = core.clientHeight;
@@ -151,6 +194,7 @@ function dessinerIndicateurs() {
   for (const m of minuteursChiffres) clearTimeout(m);
   minuteursChiffres.clear();
   info.dataset.place = libre > 95 ? "oui" : "non";
+  menuVpsPossible(libre <= 95);
   if (libre <= 95) return;                         // trop étroit (téléphone) : pas d'indicateurs
   const long = Math.min(64, libre - 20);           // traits courts : les infos restent près de la sphère
   const cx = w / 2, cy = h / 2;
@@ -186,18 +230,21 @@ function dessinerIndicateurs() {
     svgEl("path", { d: "M5 0.8 9.6 9.2H0.4Z", class: "tri" }, tri);
     svgEl("path", { d: "M5 3.6V6.1", class: "excl" }, tri);
     svgEl("circle", { cx: 5, cy: 7.6, r: 0.6, class: "excl-point" }, tri);
-    // sous la valeur, accrochés côté extérieur : une barre fixe à la valeur sur une piste pâle,
-    // un reflet qui la parcourt très lentement, puis une ligne de chiffres qui changent un à un,
-    // sur place. Chaque indicateur a son rythme : rien ne bat à l'unisson.
-    const jx = sx < 0 ? x2 : x2 - JAUGE;
+    // sous la valeur, accrochés côté extérieur : une jauge à segments dans un cadre à coins
+    // (bleu, orange au seuil, rouge au seuil critique), puis une ligne de chiffres qui changent un
+    // à un, sur place. Chaque indicateur a son rythme : rien ne bat à l'unisson.
+    const jx = sx < 0 ? x2 : x2 - JAUGE, jy = y1 + 4;
     const radar = svgEl("g", { class: "radar", "data-cote": sx < 0 ? "g" : "d" }, g);
-    svgEl("rect", { x: jx, y: y1 + 5, width: JAUGE, height: 1, class: "piste" }, radar);
-    svgEl("rect", { x: jx, y: y1 + 5, width: 0, height: 1, class: "jauge", "data-max": d.max || 100 }, radar);
-    const reflet = svgEl("rect", { x: sx < 0 ? jx : x2 - 5, y: y1 + 5, width: 5, height: 1, class: "reflet" }, radar);
-    reflet.style.setProperty("--course", `${(JAUGE - 5) * -sx}px`);
-    reflet.style.animationDuration = `${[13, 17, 15, 19][k]}s`;
-    reflet.style.animationDelay = `${-[2, 9, 5, 13][k]}s`;
-    const chiffres = svgEl("text", { x: x2, y: y1 + 14, class: "defile", "text-anchor": ancre }, g);
+    svgEl("rect", { x: jx, y: jy, width: JAUGE, height: JAUGE_H, rx: 1, class: "cadre" }, radar);
+    const c = 2.5, xd = jx + JAUGE, yb = jy + JAUGE_H;
+    svgEl("path", { class: "coins", d: `M${jx},${jy + c}V${jy}H${jx + c}M${xd - c},${jy}H${xd}V${jy + c}`
+      + `M${xd},${yb - c}V${yb}H${xd - c}M${jx + c},${yb}H${jx}V${yb - c}` }, radar);
+    const pas = (JAUGE - 3 + 1) / SEGMENTS;
+    for (let i = 0; i < SEGMENTS; i++) {
+      const s = svgEl("rect", { x: jx + 1.5 + i * pas, y: jy + 1.5, width: pas - 1, height: JAUGE_H - 3, rx: 0.4, class: "seg" }, radar);
+      s.style.setProperty("--k", i);
+    }
+    const chiffres = svgEl("text", { x: x2, y: y1 + 20, class: "defile", "text-anchor": ancre }, g);
     for (const c of CHIFFRES) {
       svgEl("tspan", {}, chiffres).textContent = c === " " ? " " : String(Math.floor(Math.random() * 10));
     }
@@ -238,6 +285,8 @@ let derniersStats = null;
 function afficherIndicateurs(anime = true) {
   info.classList.toggle("instant", !anime);        // redessin (fenêtre redimensionnée) : sans animation
   info.classList.add("visible");
+  // à l'apparition, les segments s'allument un à un (60 ms d'écart) ; ensuite, sans délai
+  if (anime) { info.classList.add("entree"); setTimeout(() => info.classList.remove("entree"), 3200); }
 }
 function majIndicateurs(s) {
   if (!s) return;
@@ -247,8 +296,9 @@ function majIndicateurs(s) {
     const v = s[d.id];
     const val = g.querySelector(".valeur");
     val.textContent = v == null ? "—" : `${v} ${d.unite}`;
-    const alerte = v != null && v >= d.seuil;
+    const niveau = niveauIndic(d, v), alerte = !!niveau;
     g.classList.toggle("alerte", alerte);
+    g.classList.toggle("critique", niveau === "critique");
     if (alerte) {
       const tri = g.querySelector(".alerte-icone");
       const x = Number(val.getAttribute("x")), y = Number(val.getAttribute("y"));
@@ -256,13 +306,78 @@ function majIndicateurs(s) {
       tri.setAttribute("transform", `translate(${tri.dataset.cote === "g" ? x + lg + 5 : x - lg - 15}, ${y - 9})`);
       tri.querySelector("title").textContent = `${d.libelle} : ${v} ${d.unite}, ${d.alerte}`;
     }
-    const j = g.querySelector(".jauge");
-    j.setAttribute("width", v == null ? 0 : Math.max(1, Math.min(1, v / (d.max || 100)) * JAUGE));
+    // segments allumés : la part de la valeur (au moins un dès qu'elle n'est pas nulle)
+    const n = v == null ? 0 : Math.min(SEGMENTS, Math.max(v > 0 ? 1 : 0, Math.round((v / (d.max || 100)) * SEGMENTS)));
+    g.querySelectorAll(".seg").forEach((s, i) => s.classList.toggle("on", i < n));
   }
+  majMenuVps();
 }
+
+/* État du serveur sur téléphone : là où les indicateurs autour de la sphère n'ont pas la place,
+   le logo ouvre un panneau avec les mêmes valeurs et l'état de Hermes et de Telegram. */
+const brandBtn = $("#brand-btn"), menuVps = $("#vps-menu");
+$("#vm-liste").innerHTML = INDICS.map((d) => `<div class="vm-ligne" data-id="${d.id}"><span class="vm-nom">${esc(d.libelle)}</span>`
+  + `<span class="vm-val">—</span><span class="vm-jauge" aria-hidden="true"><i></i></span></div>`).join("");
+function menuVpsPossible(oui) {
+  brandBtn.disabled = !oui;
+  if (!oui) ouvrirMenuVps(false);
+}
+function majMenuVps() {
+  if (menuVps.hidden) return;
+  const s = derniersStats || {};
+  for (const d of INDICS) {
+    const ligne = menuVps.querySelector(`[data-id="${d.id}"]`);
+    const v = s[d.id], niveau = niveauIndic(d, v), alerte = !!niveau;
+    ligne.querySelector(".vm-val").textContent = v == null ? "—" : `${v} ${d.unite}`;
+    ligne.querySelector(".vm-jauge i").style.width = v == null ? "0" : `${Math.max(2, Math.min(100, (v / (d.max || 100)) * 100))}%`;
+    ligne.classList.toggle("alerte", alerte);
+    ligne.classList.toggle("critique", niveau === "critique");
+    let note = ligne.querySelector(".vm-alerte");
+    if (alerte && !note) { note = document.createElement("p"); note.className = "vm-alerte"; ligne.append(note); }
+    if (note) { if (alerte) note.textContent = d.alerte.charAt(0).toUpperCase() + d.alerte.slice(1); else note.remove(); }
+  }
+  $("#vm-services").innerHTML = ["st-hermes", "st-telegram"].map((id) => {
+    const li = document.getElementById(id);
+    return `<li title="${esc(li.title)}"><i class="${esc(li.querySelector(".dot").className)}"></i>${esc(li.textContent.trim())}</li>`;
+  }).join("");
+}
+function ouvrirMenuVps(oui) {
+  if (oui === !menuVps.hidden) return;
+  menuVps.hidden = !oui;
+  brandBtn.setAttribute("aria-expanded", String(oui));
+  if (oui) { majMenuVps(); chargerStats(); }
+}
+brandBtn.addEventListener("click", () => ouvrirMenuVps(menuVps.hidden));
+
+/* Nom de l'assistant en haut : au survol, chaque lettre défile au hasard (lettres latines et
+   chiffres) puis se pose, de gauche à droite, en 0,8 s au total. Points et espaces restent en place. */
+const LETTRES = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+function hyperTexte(el, duree = 800) {
+  if (el.dataset.anime || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const final = [...(el.dataset.texte || el.textContent)];
+  const fixe = (c) => !/[\p{L}\p{N}]/u.test(c);
+  let n = 0;
+  el.dataset.anime = "1";
+  const id = setInterval(() => {
+    if (n >= final.length) {
+      clearInterval(id);
+      el.textContent = final.join("");
+      delete el.dataset.anime;
+      return;
+    }
+    el.textContent = final.map((c, i) => (fixe(c) || i <= n ? c : LETTRES[Math.floor(Math.random() * LETTRES.length)])).join("");
+    n += 0.1;
+  }, duree / (final.length * 10));
+}
+brandBtn.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") hyperTexte($("#brand-name")); });
+document.addEventListener("click", (e) => { if (!menuVps.hidden && !e.target.closest(".brand, .vps-menu")) ouvrirMenuVps(false); });
+addEventListener("keydown", (e) => { if (e.key === "Escape" && !menuVps.hidden) { ouvrirMenuVps(false); brandBtn.focus(); } });
 async function chargerStats() {
   if (!LIVE) {   // maquette : valeurs d'exemple
     derniersStats = { cpu: 12 + Math.round(Math.random() * 10), memoire: 41, disque: 23, hermes_ms: 38 };
+    // ?disque=88 dans l'adresse de la maquette : voir une jauge en alerte
+    const q = new URLSearchParams(location.search);
+    for (const d of INDICS) if (q.has(d.id)) derniersStats[d.id] = Number(q.get(d.id));
   } else {
     try {
       const r = await fetch("api/vps", { cache: "no-store" });
@@ -274,6 +389,20 @@ async function chargerStats() {
 new ResizeObserver(() => dessinerIndicateurs()).observe($("#core"));
 
 /* ================= Apparence et textes selon les réglages ================= */
+// Lecteur de l'écran verrouillé (iPhone, Android) : nom et pochette nette sur fond opaque. Sans cela,
+// iOS agrandit le favicon (flou) sur fond blanc.
+function pochette(titre, artiste) {
+  if (!("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+  const nom = config.assistant.affiche || config.assistant.nom || "Jarvis";
+  const c = encodeURIComponent(config.accent || "cyan");
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: titre || nom, artist: artiste ?? (titre ? nom : "Assistant personnel"),
+      artwork: [{ src: new URL(`pochette.png?c=${c}`, location.href).href, sizes: "512x512", type: "image/png" },
+                { src: new URL(`apple-touch-icon.png?c=${c}`, location.href).href, sizes: "180x180", type: "image/png" }],
+    });
+  } catch {}
+}
 function applyIdentity() {
   const hex = ACCENTS[config.accent] || ACCENTS.cyan;
   const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
@@ -282,6 +411,9 @@ function applyIdentity() {
   // icône de l'onglet dans la même couleur (servie par le serveur selon l'accent enregistré)
   const icone = document.querySelector('link[rel="icon"]');
   if (icone && LIVE) icone.href = `favicon.svg?c=${encodeURIComponent(config.accent || "cyan")}`;
+  const raccourci = document.querySelector('link[rel="apple-touch-icon"]');   // écran d'accueil de l'iPhone
+  if (raccourci && LIVE) raccourci.href = `apple-touch-icon.png?c=${encodeURIComponent(config.accent || "cyan")}`;
+  pochette();
   root.setProperty("--accent-soft", `rgba(${r}, ${g}, ${b}, 0.12)`);
   root.setProperty("--accent-rgb", `${r}, ${g}, ${b}`);
   root.setProperty("--accent-2", hex);
@@ -291,7 +423,8 @@ function applyIdentity() {
   orb.setAccent(hex);
 
   const nom = config.assistant.affiche || config.assistant.nom || "Jarvis";   // affiché : J.A.R.V.I.S.
-  $("#brand-name").textContent = nom.toUpperCase();
+  $("#brand-name").textContent = $("#brand-name").dataset.texte = nom.toUpperCase();
+  brandBtn.setAttribute("aria-label", `${nom} : état du serveur`);   // le texte défile au survol
   document.querySelector("#tab-jarvis [data-name]").textContent = nom;
   document.title = nom;
   $("#prompt").placeholder = `Demandez à ${nom}…`;
@@ -307,6 +440,7 @@ function applyIdentity() {
     "Après une tâche réussie, dis « retiens comment on a fait ».");
   $("#b-hour").textContent = config.brief.heure || "07:30";
   $("#guard-list").innerHTML = (config.garde_fous || []).map((g) => `<li>${esc(g)}</li>`).join("");
+  $("#guard-list").closest("fieldset").hidden = !(config.garde_fous || []).length;   // maquette sans config : pas de titre seul
   renderMemory();
 }
 
@@ -420,6 +554,8 @@ const memory = {
   ],
   pending: [
     { vous: "Vous voulez la météo de la montagne le vendredi soir.", tu: "Tu veux la météo de la montagne le vendredi soir." },
+    { vous: "Votre comptable s’appelle Claire Martin.", tu: "Ta comptable s’appelle Claire Martin." },
+    { vous: "Vous faites du sport le mardi et le jeudi à 19 h.", tu: "Tu fais du sport le mardi et le jeudi à 19 h." },
   ],
 };
 const skills = [
@@ -436,11 +572,37 @@ function sortReminders() {
   reminders.sort((x, y) => rank(x.day) - rank(y.day) || x.time.localeCompare(y.time));
 }
 function renderReminders(newIndex = -1) {
-  $("#r-count").textContent = String(reminders.length).padStart(2, "0");
+  // un rappel envoyé aujourd'hui reste affiché, grisé, jusqu'à minuit ; le compteur ne compte que ceux à venir
+  $("#r-count").textContent = String(reminders.filter((r) => !r.sent).length).padStart(2, "0");
   $("#r-list").innerHTML = reminders.length
-    ? reminders.map((r, i) => `<li${i === newIndex ? ' class="is-new"' : ""}><span class="r-time">${r.time}<span class="r-day">${r.day}</span></span><span class="r-text">${esc(r.text)}</span></li>`).join("")
+    ? reminders.map((r, i) => {
+      const cls = [i === newIndex && "is-new", r.sent && "is-sent"].filter(Boolean).join(" ");
+      return `<li${cls ? ` class="${cls}"` : ""}><span class="r-time">${r.time}<span class="r-day">${r.day}</span></span>`
+        + `<span class="r-text">${esc(r.text)}${r.sent ? '<span class="r-sent">Envoyé</span>' : ""}</span></li>`;
+    }).join("")
     : `<li class="r-empty">Aucun rappel. ${V("Dites", "Dis")} « rappelle-moi… ».</li>`;
 }
+
+/* Un rappel qui tombe pendant que l'interface est ouverte : bandeau et son, en plus de Telegram.
+   Seulement ceux vus partir pendant la visite : à l'ouverture, les rappels déjà envoyés sont juste grisés. */
+const rappelsEnvoyes = new Set();
+let rappelsConnus = false;
+function guetterRappels(liste) {
+  const nouveaux = liste.filter((x) => x.envoye && !rappelsEnvoyes.has(x.quand + x.texte));
+  for (const x of nouveaux) rappelsEnvoyes.add(x.quand + x.texte);
+  if (rappelsConnus && nouveaux.length) alerterRappel(nouveaux[nouveaux.length - 1]);
+  rappelsConnus = true;
+}
+function alerterRappel(x) {
+  $("#rappel-alerte-heure").textContent = x.heure;
+  $("#rappel-alerte-texte").textContent = x.texte;
+  const el = $("#rappel-alerte");
+  el.hidden = false;
+  el.style.animation = "none"; void el.offsetWidth; el.style.animation = "";   // rejoue l'entrée
+  jouerSon("element", { volume: 0.35 });
+  jouerSon("element", { volume: 0.25, hauteur: 1.5, dans: 0.18 });
+}
+$("#rappel-alerte-fermer").addEventListener("click", () => { $("#rappel-alerte").hidden = true; });
 
 /* Tâches du jour */
 function renderTodos(newIndex = -1) {
@@ -472,18 +634,21 @@ if (!LIVE) { majStatut("st-hermes", "Hermes", "ok"); majStatut("st-telegram", "T
 /* Données réelles (en ligne) */
 const toAdresse = (s) => ({ vous: s, tu: s });
 async function chargerDonnees() {
-  if (!LIVE) return;
+  if (!LIVE) { signalerService("hermes", "ok"); signalerService("telegram", "ok"); return; }
   try {
     const r = await fetch("api/donnees", { cache: "no-store" });
     if (r.status === 401) { location.reload(); return; }
-    if (!r.ok) { majStatut("st-hermes", "Hermes", "coupe"); return; }
+    if (!r.ok) { majStatut("st-hermes", "Hermes", "coupe"); signalerService("hermes", "warn"); signalerService("telegram", "inconnu"); return; }
     const d = await r.json();
-    reminders.splice(0, reminders.length, ...d.rappels.map((x) => ({ day: x.jour, time: x.heure, text: x.texte })));
+    signalerService("hermes", d.hermes ? "ok" : "warn");
+    signalerService("telegram", d.telegram === "ok" ? "ok" : d.telegram === "coupe" ? "warn" : "inconnu");
+    reminders.splice(0, reminders.length, ...d.rappels.map((x) => ({ day: x.jour, time: x.heure, text: x.texte, sent: !!x.envoye })));
+    guetterRappels(d.rappels);
     if (d.taches) {
       todos.splice(0, todos.length, ...d.taches.du_jour.map((t) => ({ id: t.id, text: t.texte, done: !!t.fait })));
     }
     memory.known.splice(0, memory.known.length, ...d.souvenirs.map(toAdresse));
-    memory.pending.splice(0, memory.pending.length, ...d.en_attente.map(toAdresse));
+    memory.pending.splice(0, memory.pending.length, ...d.en_attente.map((x) => ({ id: x.id, ...toAdresse(x.texte) })));
     skills.splice(0, skills.length, ...d.savoir_faire.map((s) => ({ name: s.nom, uses: 0, description: s.description })));
     $("#routine-list").innerHTML = d.routines.length
       ? d.routines.map((x) => `<li><span class="t-time">${esc(x.heure)}</span><span class="t-name">${esc(x.nom.replace(/-/g, " ").replace(/^./, (c) => c.toUpperCase()))}</span><span class="t-chan">${esc(x.canal)}</span></li>`).join("")
@@ -492,8 +657,9 @@ async function chargerDonnees() {
     majStatut("st-hermes", "Hermes", d.hermes ? "ok" : "coupe");
     majStatut("st-telegram", "Telegram", d.telegram || "inconnu");
     briefDuJour = d.brief || null;
-    renderReminders(); renderTodos(); renderMemory(); renderSkills(); renderBrief();
-  } catch { /* hors ligne : on garde l'affichage */ }
+    projetsData = { projets: d.projets || [], directives: d.directives || [] };
+    renderReminders(); renderTodos(); renderMemory(); renderSkills(); renderBrief(); renderProjets();
+  } catch { signalerService("hermes", "warn"); signalerService("telegram", "inconnu"); /* hors ligne : on garde l'affichage */ }
 }
 
 /* Mémoire : ce qui est retenu, et ce qui attend votre accord */
@@ -501,26 +667,107 @@ function renderMemory(newKnown = -1, newPending = -1) {
   const k = tu() ? "tu" : "vous";
   $("#m-count").textContent = String(memory.known.length).padStart(2, "0");
   $("#m-list").innerHTML = memory.known.map((m, i) => `<li${i === newKnown ? ' class="is-new"' : ""}>${esc(m[k])}</li>`).join("");
-  // En ligne, la validation passe par la commande d'Hermes (memory.write_approval) : un simple « oui »
-  // ne valide rien. Affichage seul ici ; la commande se tape à Jarvis sur Telegram.
-  $("#m-pending").innerHTML = memory.pending.map((m, i) => `
-    <li${i === newPending ? ' class="is-new"' : ""}>
-      <span class="m-tag">À retenir ?</span>${esc(m[k])}
-      ${LIVE ? `<p class="m-hint">${V("Pour valider, envoyez à", "Pour valider, envoie à")} ${esc(config.assistant.affiche || config.assistant.nom)} sur Telegram <code>/memory approve all</code>, ou <code>/memory reject all</code> ${V("pour refuser", "pour refuser")}. <code>/memory pending</code> ${V("liste les souvenirs en attente, avec leur numéro pour n'en valider qu'un", "liste les souvenirs en attente, avec leur numéro pour n'en valider qu'un")}.</p>` : `<div class="m-actions">
-        <button type="button" class="small-btn primary" data-keep="${i}">Retenir</button>
-        <button type="button" class="small-btn" data-drop="${i}">Oublier</button>
-      </div>`}
-    </li>`).join("");
+  renderAValider();
+}
+
+/* Ce qui attend l'accord, en liste d'étapes : une barre qui avance à chaque décision, la
+   proposition en cours avec ses boutons, les suivantes numérotées, les traitées cochées. La liste
+   reste affichée jusqu'à la dernière décision, puis se replie. Un clic sur une proposition à venir
+   la passe en cours.
+   En ligne, la validation passe par Hermes (memory.write_approval) : un simple « oui » à Jarvis ne
+   valide rien. Les boutons demandent au serveur d'appliquer /memory approve|reject (POST api/memoire). */
+const lotMemoire = [];            // { cle, m, etat: attente | retenu | oublie | traite, nouveau }
+let memoireChoisie = null, pctMemoire = 0, finLotMemoire = 0;
+const cleMemoire = (m) => String(m.id ?? m.vous);
+function majLotMemoire() {
+  const cles = new Set(memory.pending.map(cleMemoire));
+  for (const m of memory.pending) {
+    const x = lotMemoire.find((y) => y.cle === cleMemoire(m));
+    if (x) { x.m = m; if (x.etat !== "attente" && !x.envoi) x.etat = "attente"; }
+    else lotMemoire.push({ cle: cleMemoire(m), m, etat: "attente", nouveau: true });
+  }
+  // validé ailleurs (Telegram, autre onglet) : coché sans préciser
+  for (const x of lotMemoire) if (x.etat === "attente" && !cles.has(x.cle)) x.etat = "traite";
+}
+const COCHE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.4 8.3 6.9 10.7 11.6 5.6"/></svg>';
+const CROIX = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 5.5l5 5M10.5 5.5l-5 5"/></svg>';
+function renderAValider() {
+  majLotMemoire();
+  const ul = $("#m-pending"), k = tu() ? "tu" : "vous";
+  clearTimeout(finLotMemoire);
+  if (!lotMemoire.length) { ul.innerHTML = ""; pctMemoire = 0; return; }
+  const attente = lotMemoire.filter((x) => x.etat === "attente");
+  const faits = lotMemoire.length - attente.length, total = lotMemoire.length;
+  const actif = attente.find((x) => x.cle === memoireChoisie) || attente[0];
+  const pct = Math.round((faits / total) * 100);
+  const ETIQ = { retenu: "Retenu", oublie: "Oublié", traite: "Traité" };
+  ul.innerHTML = `<li class="m-tete">
+      <span class="m-tag">À valider</span>
+      <span class="m-compte">${attente.length ? `<b>${faits}</b> sur ${total}` : "Tout est traité"}</span>
+      <span class="m-barre" aria-hidden="true"><i style="width:${pctMemoire}%"></i></span>
+    </li>` + lotMemoire.map((x, i) => {
+    const etat = x === actif ? "actif" : x.etat;
+    const pastille = x.etat === "retenu" || x.etat === "traite" ? COCHE : x.etat === "oublie" ? CROIX : `<span>${i + 1}</span>`;
+    return `<li class="m-etape ${etat}${x.nouveau ? " is-new" : ""}" data-cle="${esc(x.cle)}"${etat === "attente" ? ' tabindex="0" role="button"' : ""}>
+      <span class="m-pastille">${pastille}</span>
+      <div class="m-corps">
+        <p class="m-texte">${esc(x.m[k])}</p>
+        ${ETIQ[x.etat] ? `<span class="m-etat">${ETIQ[x.etat]}</span>` : ""}
+        ${x === actif ? `<div class="m-actions">
+          <button type="button" class="small-btn primary" data-keep>Retenir</button>
+          <button type="button" class="small-btn" data-drop>Oublier</button>
+        </div>
+        <p class="m-hint" hidden></p>` : ""}
+      </div>
+    </li>`;
+  }).join("");
+  lotMemoire.forEach((x) => { x.nouveau = false; });
+  // la barre part de sa largeur précédente pour avancer en douceur
+  requestAnimationFrame(() => { const b = ul.querySelector(".m-barre i"); if (b) b.style.width = `${pct}%`; });
+  pctMemoire = pct;
+  if (!attente.length) {
+    finLotMemoire = setTimeout(() => {
+      ul.classList.add("se-replie");
+      setTimeout(() => { ul.classList.remove("se-replie"); lotMemoire.length = 0; memoireChoisie = null; renderAValider(); }, 380);
+    }, 2400);
+  }
+}
+async function deciderMemoire(x, retenir, li) {
+  if (!LIVE) {                                     // maquette : tout se passe dans la page
+    const i = memory.pending.findIndex((m) => cleMemoire(m) === x.cle);
+    const [m] = i >= 0 ? memory.pending.splice(i, 1) : [x.m];
+    x.etat = retenir ? "retenu" : "oublie";
+    if (retenir) { memory.known.unshift(m); renderMemory(0); } else renderMemory();
+    return;
+  }
+  const aide = li.querySelector(".m-hint");
+  li.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  aide.hidden = false;
+  aide.textContent = "Un instant…";
+  let msg = "";
+  try {
+    x.envoi = true;
+    const r = await fetch("api/memoire", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: x.m.id, decision: retenir ? "retenir" : "oublier" }) });
+    if (r.status === 401) { location.reload(); return; }
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.ok) { x.etat = retenir ? "retenu" : "oublie"; await chargerDonnees(); return; }
+    msg = d.message || d.erreur || "Le serveur n'a pas pu le faire.";
+  } catch { msg = "Connexion coupée : réessayez dans un instant."; }
+  finally { x.envoi = false; }
+  aide.textContent = msg;
+  li.querySelectorAll("button").forEach((b) => { b.disabled = false; });
 }
 $("#m-pending").addEventListener("click", (e) => {
-  const keep = e.target.dataset.keep, drop = e.target.dataset.drop;
-  if (keep !== undefined) {
-    memory.known.unshift(memory.pending.splice(Number(keep), 1)[0]);
-    renderMemory(0);
-  } else if (drop !== undefined) {
-    memory.pending.splice(Number(drop), 1);
-    renderMemory();
-  }
+  const li = e.target.closest(".m-etape");
+  const x = li && lotMemoire.find((y) => y.cle === li.dataset.cle);
+  if (!x) return;
+  const b = e.target.closest("button");
+  if (b && (b.hasAttribute("data-keep") || b.hasAttribute("data-drop"))) { deciderMemoire(x, b.hasAttribute("data-keep"), li); return; }
+  if (li.classList.contains("attente")) { memoireChoisie = x.cle; renderAValider(); }
+});
+$("#m-pending").addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches(".m-etape.attente")) { e.preventDefault(); e.target.click(); }
 });
 
 /* Savoir-faire */
@@ -572,16 +819,402 @@ function renderBrief() {
   $("#b-list").innerHTML = items.map((t) => `<li><span>${t}</span></li>`).join("");
 }
 
-/* Onglets */
-const tabs = [...document.querySelectorAll('.tabs [role="tab"]')];
-tabs.forEach((t) => t.addEventListener("click", () => {
-  tabs.forEach((x) => {
-    const on = x === t;
-    x.setAttribute("aria-selected", String(on));
-    document.getElementById(x.getAttribute("aria-controls")).hidden = !on;
+/* ================= Projets (agents cadres) =================
+   État de chaque projet (contrat commun, relevé par le service MCP) et journal des directives.
+   Tout ce texte vient des projets : affiché échappé, jamais interprété. */
+let projetsData = { projets: [], directives: [] };
+const STATUT_PROJET = { ok: ["ok", "En marche"], attention: ["warn", "À surveiller"], alerte: ["alerte", "Alerte"],
+  pause: ["pause", "En pause"], inconnu: ["", "État inconnu"] };
+const STATUT_DIRECTIVE = { envoyee: "Envoyée", en_cours: "En cours", repondu: "Répondu", fait: "Fait", bloque: "Bloqué",
+  erreur: "Erreur", sans_reponse: "Sans réponse", info: "Info" };
+function heureCourte(iso) {
+  if (!iso) return { h: "--:--", j: "" };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { h: "--:--", j: "" };
+  const h = d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+  const auj = new Date(); const hier = new Date(Date.now() - 864e5);
+  const j = d.toDateString() === auj.toDateString() ? "Auj." : d.toDateString() === hier.toDateString() ? "Hier"
+    : d.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" });
+  return { h, j };
+}
+function renderProjets() {
+  const liste = projetsData.projets || [];
+  const tab = $("#tab-projets");
+  const visible = liste.length > 0 || (config.projets || []).length > 0;
+  tab.hidden = !visible;
+  if (!visible && tab.getAttribute("aria-selected") === "true") showTab("tab-today");
+  const alertes = liste.flatMap((p) => (p.etat?.alertes || []));
+  const graves = alertes.filter((a) => a.niveau === "alerte").length;
+  const badge = $("#p-badge");
+  badge.hidden = !alertes.length;
+  badge.textContent = String(alertes.length);
+  badge.classList.toggle("alerte", graves > 0);
+  if (projetOuvert === undefined) projetOuvert = liste[0]?.id ?? null;
+  $("#p-projets").innerHTML = liste.length ? `<div class="p-acc">${liste.map((p, i) => blocProjet(p, i)).join("")}</div>` : "";
+  const acc = $("#p-projets .p-acc");
+  if (acc) { groupesAccordeon(acc); acc.querySelectorAll(".p-item").forEach((it) => projetsVus.add(it.dataset.projet)); }
+  compterProjets();
+  $("#d-hint").textContent = `${V("Dites", "Dis")} « demande à l’agent … de … » : la réponse arrive ici.`;
+  const dj = projetsData.directives || [];
+  const noms = Object.fromEntries(liste.map((p) => [p.id, p.nom]));
+  $("#d-count").textContent = String(dj.filter((x) => x.type === "directive").length).padStart(2, "0");
+  $("#d-list").innerHTML = dj.length ? dj.map((x) => {
+    const q = heureCourte(x.le);
+    const projet = esc(noms[x.projet] || x.projet || "");
+    const par = x.par === "interface" ? '<span class="d-par">depuis l’interface</span>' : "";
+    let corps;
+    if (x.type === "rapport") {
+      corps = `<p class="d-consigne">Rapport de ${projet}</p><p class="d-rapport">${esc(x.texte)}</p>`;
+    } else if (x.type === "action") {
+      corps = `<p class="d-consigne">Action « ${esc(x.libelle || x.action)} » · ${projet}${par}</p>`
+        + (x.reponse || x.erreur ? `<p class="d-reponse${x.erreur ? " erreur" : ""}">${esc(x.erreur || x.reponse)}</p>` : "");
+    } else {
+      corps = `<p class="d-consigne">${esc(x.consigne)}${par}</p>`
+        + (x.reponse ? `<p class="d-reponse">${esc(x.reponse)}</p>` : "")
+        + (x.erreur ? `<p class="d-reponse erreur">${esc(x.erreur)}</p>` : "")
+        + (x.rapports || []).map((r) => `<p class="d-rapport">${esc(r.texte)}</p>`).join("");
+    }
+    const etat = x.statut || (x.type === "rapport" ? "info" : "");
+    return `<li><span class="r-time">${q.h}<span class="r-day">${x.type === "rapport" ? q.j : projet || q.j}</span></span>`
+      + `<div>${corps}${etat ? `<span class="d-etat ${esc(etat)}">${STATUT_DIRECTIVE[etat] || esc(etat)}</span>` : ""}</div></li>`;
+  }).join("") : '<li class="r-empty">Aucune directive pour l’instant.</li>';
+}
+/* Un projet = un élément d'accordéon : en-tête (icône, nom, statut, chevron) et, ouvert, une
+   mosaïque : résumé, tuiles des indicateurs (chiffre qui monte jusqu'à sa valeur, rangée de blocs
+   qui s'allument), alertes, éléments en attente, actions. Un seul projet ouvert à la fois ; les
+   autres forment un bloc continu, l'ouvert s'en détache (marges et arrondis en ressort). */
+let projetOuvert;                         // id du projet ouvert, null si tous fermés
+const projetsVus = new Set();             // déjà affichés : pas d'animation d'entrée aux rafraîchissements
+const valeursVues = new Map();            // dernière valeur affichée par tuile : le chiffre monte depuis celle-ci
+const CHEVRON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>';
+const ICONE_ELEMENT = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/></svg>';
+const nombre = (v) => (/^\s*-?\d+([.,]\d+)?\s*$/.test(String(v)) ? Number(String(v).replace(",", ".")) : null);
+function depuis(iso) {
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (!Number.isFinite(s)) return "—";
+  return s < 60 ? `il y a ${s} s` : s < 3600 ? `il y a ${Math.floor(s / 60)} min` : `à ${heureCourte(iso).h}`;
+}
+// Indicateurs : grille compacte libellé / valeur ; une valeur chiffrée monte jusqu'à sa valeur.
+// (Les barres de progression sont gardées pour ce qui avance vraiment : chargement, déploiement…)
+function tuileIndicateur(p, x, k) {
+  const n = nombre(x.valeur), ton = esc(x.ton || "");
+  const cle = `${p.id}/${x.libelle}`;
+  const depart = valeursVues.has(cle) ? valeursVues.get(cle) : 0;
+  valeursVues.set(cle, n);
+  const compte = n !== null ? ` p-chiffre" data-de="${depart ?? n}" data-vers="${n}` : "";
+  return `<div style="--k:${k}"><dt>${esc(x.libelle)}</dt><dd class="${ton}${compte}">${esc(x.valeur)}</dd></div>`;
+}
+function blocProjet(p, i) {
+  const e = p.etat;
+  const [dot, lib] = e ? STATUT_PROJET[e.statut] || STATUT_PROJET.inconnu : ["", "Indisponible"];
+  const ouvert = p.id === projetOuvert;
+  const id = `p-corps-${esc(p.id)}`;
+  const resume = e ? (e.resume || "") : (p.erreur || "État indisponible.");
+  const tuiles = (e?.indicateurs || []).map((x, k) => tuileIndicateur(p, x, k)).join("");
+  const al = (e?.alertes || []).map((a) => `<li class="${esc(a.niveau)}">${esc(a.texte)}</li>`).join("");
+  const el = (e?.elements || []).map((x, k) => {
+    const q = heureCourte(x.quand);
+    return `<li style="--k:${k}"><span class="p-el-ico">${ICONE_ELEMENT}</span>`
+      + `<span class="p-el-txt"><b>${esc(x.titre)}</b>${x.detail ? `<small>${esc(x.detail)}</small>` : ""}</span>`
+      + `<span class="p-el-quand">${x.quand ? `${q.h}<small>${q.j}</small>` : ""}</span></li>`;
+  }).join("");
+  const act = (e?.actions || []).map((a) =>
+    `<button type="button" class="small-btn" data-projet="${esc(p.id)}" data-action="${esc(a.id)}" data-confirmation="${esc(a.confirmation || "")}">${esc(a.libelle)}</button>`).join("");
+  const liens = (e?.liens || []).map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.titre)} ↗</a>`).join("");
+  return `<article class="p-item${ouvert ? " ouvert" : ""}${e ? "" : " indisponible"}${projetsVus.has(p.id) ? "" : " entree"}" data-projet="${esc(p.id)}" style="--i:${i}">
+    <h3 class="p-titre"><button type="button" class="p-tete" aria-expanded="${ouvert}" aria-controls="${id}">
+      <span class="p-ico ${dot}" aria-hidden="true">${esc((p.nom || p.id).trim().charAt(0).toUpperCase())}</span>
+      <span class="p-nom">${esc(p.nom)}</span>
+      <span class="p-statut"><i class="dot ${dot}"></i>${lib}</span>
+      <span class="p-chevron">${CHEVRON}</span>
+    </button></h3>
+    <div class="p-region" id="${id}" role="region"${ouvert ? "" : " hidden"}><div class="p-corps">
+      ${resume ? `<p class="p-resume">${esc(resume)}</p>` : ""}
+      ${tuiles ? `<dl class="p-stats">${tuiles}</dl>` : ""}
+      ${al ? `<ul class="p-alertes">${al}</ul>` : ""}
+      ${el ? `<div class="p-bloc"><p class="p-bloc-titre">En attente<span>${e.elements.length}</span></p><ul class="p-elements">${el}</ul></div>` : ""}
+      ${act ? `<div class="p-actions">${act}</div>` : ""}
+      <p class="p-retour" role="status"></p>
+      <p class="p-pied"><span>Cadre ${esc(p.cadre || p.id)}</span><span>Relevé <span data-releve="${esc(p.releve || "")}">${p.releve ? depuis(p.releve) : "—"}</span>${p.ancien ? " (dernier connu)" : ""}</span>${liens}</p>
+    </div></div>
+  </article>`;
+}
+// Groupes façon accordéon à ressort : l'ouvert et ses voisins prennent l'arrondi, l'ouvert et
+// celui qui le suit se détachent de 12 px.
+function groupesAccordeon(acc) {
+  const items = [...acc.querySelectorAll(".p-item")];
+  const io = items.findIndex((it) => it.classList.contains("ouvert"));
+  items.forEach((it, i) => {
+    it.classList.toggle("debut", i === 0 || i === io || i === io + 1);
+    it.classList.toggle("fin", i === items.length - 1 || i === io || i === io - 1);
+    it.classList.toggle("detache", i > 0 && (i === io || i === io + 1));
   });
-}));
+}
+// Chiffres des tuiles : montent depuis leur dernière valeur affichée (1,3 s, ralentissent à la fin)
+function compterProjets(depuisZero = false) {
+  for (const dd of document.querySelectorAll("#p-projets .p-chiffre")) {
+    const de = depuisZero ? 0 : Number(dd.dataset.de), vers = Number(dd.dataset.vers);
+    if (de === vers || MOUVEMENT_REDUIT.matches || dd.closest(".p-region[hidden]")) continue;
+    const t0 = performance.now(), dec = String(dd.textContent).includes(",") || !Number.isInteger(vers) ? 1 : 0;
+    const pas = (t) => {
+      const k = Math.min(1, (t - t0) / 1300), v = de + (vers - de) * (1 - (1 - k) ** 4);
+      dd.textContent = v.toFixed(dec).replace(".", ",");
+      if (k < 1 && dd.isConnected) requestAnimationFrame(pas);
+    };
+    requestAnimationFrame(pas);
+  }
+}
+setInterval(() => document.querySelectorAll("#p-projets [data-releve]").forEach((s) => { if (s.dataset.releve) s.textContent = depuis(s.dataset.releve); }), 1000);
+// Ouvrir ou fermer : hauteur en ressort (ouverture plus souple que la fermeture), contenu en fondu.
+function basculerProjet(item) {
+  const acc = item.closest(".p-acc");
+  const ouvrir = !item.classList.contains("ouvert");
+  for (const it of acc.querySelectorAll(".p-item")) {
+    const doit = ouvrir && it === item;
+    if (doit === it.classList.contains("ouvert")) continue;
+    it.classList.toggle("ouvert", doit);
+    it.querySelector(".p-tete").setAttribute("aria-expanded", String(doit));
+    animerRegion(it.querySelector(".p-region"), doit);
+  }
+  projetOuvert = ouvrir ? item.dataset.projet : null;
+  groupesAccordeon(acc);
+}
+function animerRegion(region, ouvrir) {
+  const corps = region.firstElementChild;
+  region.getAnimations().forEach((a) => a.cancel());
+  const depart = region.hidden ? 0 : region.getBoundingClientRect().height;
+  region.hidden = false;
+  const arrivee = ouvrir ? corps.offsetHeight : 0;
+  const { easing, duree } = ouvrir ? ressort(300, 23.6) : ressort(423, 30.5);
+  const a = region.animate([{ height: `${depart}px` }, { height: `${arrivee}px` }], { duration: duree, easing });
+  corps.animate([{ opacity: ouvrir ? 0 : 1 }, { opacity: ouvrir ? 1 : 0 }],
+    { duration: MOUVEMENT_REDUIT.matches ? 0 : 180, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" });
+  a.onfinish = () => { if (!ouvrir) region.hidden = true; corps.getAnimations().forEach((x) => x.cancel()); };
+  if (ouvrir) compterProjets(true);
+}
+// en arrivant sur l'onglet Projets : la mosaïque du projet ouvert se recompose
+$("#tab-projets").addEventListener("click", () => {
+  if (MOUVEMENT_REDUIT.matches) return;
+  document.querySelectorAll("#p-projets .p-item").forEach((it) => { it.classList.remove("entree"); void it.offsetWidth; it.classList.add("entree"); });
+  compterProjets(true);
+});
+$("#p-projets").addEventListener("click", async (e) => {
+  const tete = e.target.closest(".p-tete");
+  if (tete) { basculerProjet(tete.closest(".p-item")); return; }
+  const b = e.target.closest("button[data-action]");
+  if (!b) return;
+  const retour = b.closest(".p-item").querySelector(".p-retour");
+  if (!confirm(b.dataset.confirmation || `${b.textContent} ?`)) return;
+  if (!LIVE) { retour.textContent = "Maquette : rien n’est envoyé."; return; }
+  b.disabled = true;
+  retour.textContent = "Envoi…";
+  try {
+    const r = await fetch("api/projets/action", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projet: b.dataset.projet, action: b.dataset.action }) });
+    const d = await r.json().catch(() => ({}));
+    retour.textContent = r.ok ? (d.reponse || "Fait.") : (d.erreur || "Action impossible.");
+    if (r.ok) setTimeout(chargerDonnees, 1500);
+  } catch { retour.textContent = "Serveur injoignable."; }
+  b.disabled = false;
+});
+// Maquette : un projet d'exemple, pour voir l'onglet (jarvis.config.json avec « projets », ou ?projets dans l'adresse)
+if (!LIVE && ((config.projets || []).length || new URLSearchParams(location.search).has("projets"))) {
+  const il_y_a = (min) => new Date(Date.now() - min * 6e4).toISOString();
+  projetsData = {
+    projets: [{ id: "social", nom: "Social", cadre: "social", releve: il_y_a(1), etat: {
+      titre: "Social", statut: "attention", resume: "6 publications planifiées cette semaine, 2 visuels attendent votre OK sur Telegram.",
+      indicateurs: [{ libelle: "Planifiées", valeur: "6", ton: "ok" }, { libelle: "À valider", valeur: "2", ton: "attention" },
+        { libelle: "Abonnés 7 j", valeur: "+128" }, { libelle: "Engagement", valeur: "4,2 %" }],
+      alertes: [{ texte: "LinkedIn : connexion à renouveler avant vendredi.", niveau: "attention" }],
+      elements: [{ titre: "Carrousel « 5 erreurs »", detail: "Instagram · attend le OK", quand: il_y_a(42) },
+        { titre: "Vidéo « Coulisses »", detail: "TikTok · attend le OK", quand: il_y_a(95) }],
+      liens: [{ titre: "Calendrier", url: "https://exemple.fr/calendrier" }],
+      actions: [{ id: "pause_tout", libelle: "Tout mettre en pause", confirmation: "Mettre en pause toutes les publications planifiées ?" },
+        { id: "reprendre_tout", libelle: "Reprendre", confirmation: "Reprendre les publications ?" }] } },
+      { id: "veille", nom: "Veille", cadre: "veille", releve: il_y_a(3), etat: {
+        titre: "Veille", statut: "ok", resume: "12 sources suivies, 5 articles retenus ce matin.",
+        indicateurs: [{ libelle: "Sources", valeur: "12", ton: "ok" }, { libelle: "Retenus", valeur: "5" },
+          { libelle: "Résumés envoyés", valeur: "3" }, { libelle: "Planning", valeur: "actif" }],
+        alertes: [], elements: [{ titre: "Résumé de la semaine", detail: "Prêt pour vendredi", quand: il_y_a(30) }],
+        liens: [], actions: [] } },
+      { id: "boutique", nom: "Boutique", cadre: "boutique", releve: il_y_a(40), ancien: true, etat: null, erreur: "Serveur du projet injoignable." }],
+    directives: [
+      { id: "d-1", type: "directive", projet: "social", le: il_y_a(12), par: "assistant", consigne: "Fais-moi le bilan des publications de la semaine.",
+        statut: "repondu", reponse: "9 publications, 1 refusée au contrôle. Meilleure : le carrousel « 5 erreurs de débutant » (3,1 k vues, 212 enregistrements).", rapports: [] },
+      { id: "r-1", type: "rapport", projet: "social", le: il_y_a(70), texte: "Pic d’engagement sur Instagram : la vidéo des coulisses dépasse 10 k vues.", statut: "info" },
+      { id: "d-2", type: "directive", projet: "social", le: il_y_a(180), par: "assistant", consigne: "Prépare trois idées de posts pour le salon de jeudi.",
+        statut: "en_cours", reponse: "En cours : je rédige les textes et je t’envoie les visuels à valider.", rapports: [] },
+    ],
+  };
+}
+
+/* Onglets */
+// Une pastille glisse sous l'onglet survolé (à la souris), revient sur l'onglet choisi quand la
+// souris s'en va, et s'y pose avec un léger rebond au clic.
+const tabs = [...document.querySelectorAll('.tabs [role="tab"]')];
+const barreOnglets = $(".tabs"), curseurOnglet = $(".tabs-curseur");
+const ongletChoisi = () => tabs.find((t) => t.getAttribute("aria-selected") === "true");
+function placerCurseur(btn, anime = true) {
+  if (!btn || btn.hidden || !btn.offsetWidth) return;
+  const s = curseurOnglet.style;
+  const premier = !s.width;
+  s.transition = anime && !premier ? "" : "none";
+  s.transform = `translateX(${btn.offsetLeft}px)`;
+  s.width = `${btn.offsetWidth}px`;
+  s.opacity = "1";
+  if (s.transition === "none") { void curseurOnglet.offsetWidth; s.transition = ""; }
+  tabs.forEach((t) => t.classList.toggle("sous-curseur", t === btn));
+}
+tabs.forEach((t) => {
+  t.addEventListener("click", () => {
+    tabs.forEach((x) => {
+      const on = x === t;
+      x.setAttribute("aria-selected", String(on));
+      document.getElementById(x.getAttribute("aria-controls")).hidden = !on;
+    });
+    placerCurseur(t);
+    curseurOnglet.animate([{ boxShadow: "inset 0 0 0 1px rgba(var(--accent-rgb), 0.6), 0 0 18px rgba(var(--accent-rgb), 0.35)" }, {}],
+      { duration: 500, easing: "ease-out" });
+  });
+  t.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") placerCurseur(t); });
+});
+barreOnglets.addEventListener("pointerleave", () => placerCurseur(ongletChoisi()));
+// Même marge de chaque côté du nom, pour les trois onglets : 12 px si la place le permet, sinon
+// la plus grande marge égale qui tient (et des lettres un peu moins espacées s'il le faut).
+let margeOnglets = "";
+function ajusterOnglets() {
+  const vis = tabs.filter((t) => !t.hidden);
+  const libre = barreOnglets.clientWidth - 6;
+  if (libre <= 0 || !vis.length) return;
+  const st = barreOnglets.style;
+  for (const espace of ["0.16em", "0.1em"]) {
+    st.setProperty("--onglet-espace", espace);
+    st.setProperty("--onglet-marge", "0px");
+    st.setProperty("--onglet-croit", "0");          // largeur du seul contenu, sans la place libre
+    const contenu = vis.reduce((s, t) => s + t.offsetWidth, 0);
+    st.removeProperty("--onglet-croit");
+    const marge = Math.floor((libre - contenu) / (2 * vis.length));
+    if (marge >= 8 || espace === "0.1em") {
+      const v = `${Math.max(3, Math.min(12, marge))}px/${espace}`;
+      st.setProperty("--onglet-marge", `${Math.max(3, Math.min(12, marge))}px`);
+      margeOnglets = v;
+      return;
+    }
+  }
+}
+// largeur des onglets changée (polices chargées, nom de l'assistant, onglet Projets affiché) : sans animation
+const suiviOnglets = new ResizeObserver(() => {
+  const avant = margeOnglets;
+  ajusterOnglets();
+  if (avant === margeOnglets || !avant) placerCurseur(ongletChoisi(), false);
+});
+[barreOnglets, ...tabs].forEach((t) => suiviOnglets.observe(t));
 function showTab(id) { document.getElementById(id).click(); }
+
+/* Ordre des panneaux d'Aujourd'hui et de l'onglet de l'assistant, sur ordinateur : une poignée
+   apparaît au survol d'un panneau ; on le glisse (au-delà de 6 px) et les autres s'écartent.
+   Flèches haut et bas sur la poignée : même chose au clavier. Ordre gardé dans ce navigateur. */
+const TRI_POSSIBLE = matchMedia("(min-width: 1100px) and (hover: hover) and (pointer: fine)");
+const PANES_TRIABLES = ["pane-today", "pane-jarvis"];
+const panneauxDe = (pane) => [...pane.querySelectorAll(":scope > .panel[data-panneau]")];
+function sauverOrdre(pane) { store.set(`jarvis.ordre.${pane.id}`, panneauxDe(pane).map((p) => p.dataset.panneau)); }
+function deplacerPanneau(pane, panneau, avant) {
+  const tous = panneauxDe(pane);
+  const hauts = new Map(tous.map((p) => [p, p.getBoundingClientRect().top]));
+  if (avant) pane.insertBefore(panneau, avant); else pane.append(panneau);
+  for (const p of tous) {
+    if (p === panneau) continue;
+    const d = hauts.get(p) - p.getBoundingClientRect().top;
+    if (d) p.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: MOUVEMENT_REDUIT.matches ? 0 : 200, easing: "ease" });
+  }
+}
+const GRIP = '<svg viewBox="0 0 16 10" aria-hidden="true"><circle cx="3" cy="3" r="1.1"/><circle cx="8" cy="3" r="1.1"/><circle cx="13" cy="3" r="1.1"/><circle cx="3" cy="7" r="1.1"/><circle cx="8" cy="7" r="1.1"/><circle cx="13" cy="7" r="1.1"/></svg>';
+for (const id of PANES_TRIABLES) {
+  const pane = document.getElementById(id);
+  // ordre enregistré : les panneaux connus d'abord dans cet ordre, les nouveaux ensuite
+  const ordre = store.get(`jarvis.ordre.${id}`, null);
+  if (Array.isArray(ordre)) {
+    const rang = (p) => { const i = ordre.indexOf(p.dataset.panneau); return i < 0 ? 999 : i; };
+    panneauxDe(pane).sort((a, b) => rang(a) - rang(b)).forEach((p) => pane.append(p));
+  }
+  for (const p of panneauxDe(pane)) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "poignee";
+    b.title = "Glisser pour déplacer le panneau";
+    b.setAttribute("aria-label", `Déplacer le panneau ${p.querySelector("h2")?.textContent || ""} (flèches haut et bas)`);
+    b.innerHTML = GRIP;
+    p.prepend(b);
+  }
+  pane.addEventListener("keydown", (e) => {
+    const b = e.target.closest(".poignee");
+    if (!b || !TRI_POSSIBLE.matches || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    e.preventDefault();
+    const p = b.closest(".panel"), tous = panneauxDe(pane), i = tous.indexOf(p);
+    if (e.key === "ArrowUp" && i > 0) deplacerPanneau(pane, p, tous[i - 1]);
+    else if (e.key === "ArrowDown" && i < tous.length - 1) deplacerPanneau(pane, p, tous[i + 2] || null);
+    else return;
+    b.focus();
+    sauverOrdre(pane);
+  });
+  pane.addEventListener("pointerdown", (e) => {
+    const b = e.target.closest(".poignee");
+    if (!b || !TRI_POSSIBLE.matches || e.button !== 0) return;
+    e.preventDefault();
+    const panneau = b.closest(".panel"), col = pane.closest(".col");
+    const x0 = e.clientX, y0 = e.clientY;
+    let fantome = null, r0 = null, defile = 0;
+    const cible = (y) => {
+      // milieu de chaque autre panneau, d'après la mise en page (sans les décalages en cours)
+      const haut = pane.getBoundingClientRect().top;
+      return panneauxDe(pane).find((f) => f !== panneau && y < haut + f.offsetTop + f.offsetHeight / 2) || null;
+    };
+    const bouger = (ev) => {
+      if (!fantome) {
+        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 6) return;
+        r0 = panneau.getBoundingClientRect();
+        fantome = panneau.cloneNode(true);
+        fantome.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+        fantome.classList.add("tri-fantome");
+        fantome.setAttribute("aria-hidden", "true");
+        Object.assign(fantome.style, { left: `${r0.left}px`, top: `${r0.top}px`, width: `${r0.width}px`, height: `${r0.height}px` });
+        document.body.append(fantome);
+        panneau.classList.add("tri-source");
+        document.body.classList.add("tri-en-cours");
+      }
+      fantome.style.transform = `translate(${ev.clientX - x0}px, ${ev.clientY - y0}px)`;
+      const avant = cible(ev.clientY);
+      const suivant = panneauxDe(pane)[panneauxDe(pane).indexOf(panneau) + 1] || null;
+      if (avant !== panneau && avant !== suivant) deplacerPanneau(pane, panneau, avant);
+      // défilement de la colonne près de ses bords
+      const rc = col.getBoundingClientRect();
+      defile = ev.clientY < rc.top + 48 ? -8 : ev.clientY > rc.bottom - 48 ? 8 : 0;
+    };
+    const tic = setInterval(() => { if (defile) col.scrollTop += defile; }, 16);
+    const fin = () => {
+      clearInterval(tic);
+      // à l'écoute de la fenêtre et non de la poignée : déplacer le panneau dans la page fait
+      // perdre à la poignée la capture du pointeur
+      removeEventListener("pointermove", bouger);
+      removeEventListener("pointerup", fin);
+      removeEventListener("pointercancel", fin);
+      if (!fantome) return;
+      const r = panneau.getBoundingClientRect();
+      const a = fantome.animate([{ transform: fantome.style.transform },
+        { transform: `translate(${r.left - r0.left}px, ${r.top - r0.top}px)` }],
+        { duration: MOUVEMENT_REDUIT.matches ? 0 : 250, easing: "ease", fill: "forwards" });
+      a.onfinish = () => {
+        fantome.remove();
+        panneau.classList.remove("tri-source");
+        document.body.classList.remove("tri-en-cours");
+      };
+      sauverOrdre(pane);
+    };
+    addEventListener("pointermove", bouger);
+    addEventListener("pointerup", fin);
+    addEventListener("pointercancel", fin);
+  });
+}
 
 /* ================= Discussion ================= */
 // Markdown minimal et sûr : paragraphes, listes, gras, et blocs ```carte {json}```.
@@ -754,7 +1387,7 @@ async function mockReply(text) {
 
   if (/point|rapport|bilan|r[ée]sum[ée]/.test(t)) {
     const left = todos.filter((x) => !x.done).length;
-    const next = reminders[0];
+    const next = reminders.find((r) => !r.sent);
     const card = {
       titre: "Point de la journée",
       lignes: [
@@ -830,6 +1463,38 @@ function chaineSon() {
   sonMesure.connect(compresseur).connect(gainVoix).connect(limiteur).connect(sonCtx.destination);
   return sonCtx;
 }
+// --- Safari sur iPhone : un son ne part que si un geste (toucher, touche) l'a « débloqué » ---
+// La réponse arrive quelques secondes après l'envoi, hors du geste : chaque nouveau lecteur était
+// refusé. Un seul lecteur sert donc à toutes les répliques : débloqué au premier geste par 50 ms
+// de silence, il le reste. Le contexte audio est repris à chaque geste (iOS le suspend quand
+// l'écran se verrouille). « playback » : la voix sort même en mode silencieux (Safari 17 et plus).
+const lecteur = new Audio();
+lecteur.setAttribute("playsinline", "");
+const SILENCE = URL.createObjectURL(new Blob([
+  Uint8Array.from(atob("UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAAA="), (c) => c.charCodeAt(0)),
+  new Uint8Array(400).fill(128)], { type: "audio/wav" }));
+let lecteurPret = false, lecteurBranche = false, voixNavPrete = false, micOuvert = false;
+function sessionAudio(type) { try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {} }
+function debloquerAudio() {
+  if (!micOuvert) sessionAudio("playback");       // pendant l'écoute, le micro garde la main
+  const ctx = sonCtx || window.__sonCtx;
+  if (ctx && ctx.state !== "running") ctx.resume().catch(() => {});
+  if (!lecteurPret && !voixEnCours) {
+    lecteur.src = SILENCE;
+    // AbortError : une vraie réplique a pris la place du silence, le lecteur est débloqué quand même
+    lecteur.play().then(() => { lecteurPret = true; }, (e) => { if (e.name === "AbortError") lecteurPret = true; });
+  }
+  // voix du navigateur (secours sans voix du serveur) : même règle sur iPhone
+  if (!voixNavPrete && "speechSynthesis" in window && matchMedia("(pointer: coarse)").matches && !speechSynthesis.speaking) {
+    voixNavPrete = true;
+    const u = new SpeechSynthesisUtterance(" ");
+    u.volume = 0;
+    speechSynthesis.speak(u);
+  }
+}
+// gestes qui autorisent le son sur iPhone (pas « pointerdown » ni « touchstart »)
+const GESTES = ["touchend", "click", "keydown"];
+GESTES.forEach((t) => addEventListener(t, debloquerAudio, { capture: true, passive: true }));
 // --- Sons de l'interface (règle « Sons du motion design ») ---
 // Fichiers et licences : web/sons/LICENCES.md. Discrets, coupés par le réglage « Sons de l'interface ».
 // Ils passent par le contexte audio de la page, sans le filtre de la voix.
@@ -871,12 +1536,18 @@ async function parlerServeur(texte, { audio: pret, onDebut } = {}) {
   const blob = await (pret || obtenirAudio(texte));
   if (!blob) return "serveur";
   const url = URL.createObjectURL(blob);
-  const el = new Audio(url);
+  const el = lecteur;
+  sessionAudio("playback");
   try {
     const ctx = chaineSon();
-    if (ctx.state === "suspended") await ctx.resume().catch(() => {});
-    ctx.createMediaElementSource(el).connect(sonEntree);
+    // hors d'un geste, la reprise peut rester en attente : on n'attend pas plus de 300 ms
+    if (ctx.state !== "running") await Promise.race([ctx.resume().catch(() => {}), sleep(300)]);
+    // le lecteur passe par le traitement de la voix seulement si le contexte tourne (sinon : silence) ;
+    // ce branchement ne se fait qu'une fois par lecteur
+    if (!lecteurBranche && ctx.state === "running") { ctx.createMediaElementSource(el).connect(sonEntree); lecteurBranche = true; }
   } catch {}
+  el.src = url;
+  voixEnCours = el;
   const mesures = new Float32Array(sonMesure ? sonMesure.fftSize : 0);
   let anim = 0;
   const suivre = () => {
@@ -889,12 +1560,17 @@ async function parlerServeur(texte, { audio: pret, onDebut } = {}) {
     anim = requestAnimationFrame(suivre);
   };
   const fin = (res) => { cancelAnimationFrame(anim); orb.setLevel(0); URL.revokeObjectURL(url); return res; };
-  try { await el.play(); } catch (e) { return fin(e.name === "NotAllowedError" ? "not-allowed" : "lecture"); }
+  try { await el.play(); } catch (e) {
+    voixEnCours = null;
+    // AbortError : la voix a été coupée pendant le démarrage (pas une panne : pas de voix de secours)
+    return fin(e.name === "AbortError" ? null : e.name === "NotAllowedError" ? "not-allowed" : "lecture");
+  }
   if (onDebut) onDebut();
+  pochette();                                   // écran verrouillé : le nom de l'assistant
   suivre();
-  voixEnCours = el;
   await new Promise((ok) => { el.onended = ok; el.onerror = ok; el.onpause = ok; });
   voixEnCours = null;
+  if (musiquePrete && !audio.paused) pochetteMusique();   // la musique reprend la main
   return fin(null);
 }
 
@@ -1057,7 +1733,7 @@ async function accueilParle() {
   const geste = navigator.userActivation ? navigator.userActivation.hasBeenActive : true;
   if (geste && (await dire()) !== "not-allowed") return true;
   try { sessionStorage.removeItem("jarvis.accueil"); } catch {}
-  await new Promise((go) => ["pointerdown", "keydown"].forEach((t) => addEventListener(t, go, { capture: true, once: true })));
+  await new Promise((go) => GESTES.forEach((t) => addEventListener(t, go, { capture: true, once: true })));
   if (config.accueil !== false) await dire();
   return true;
 }
@@ -1126,6 +1802,8 @@ function finirConversation() {
   attenuerMusique(false);
 }
 async function startMic() {
+  sessionAudio("auto");                            // iPhone : le micro a besoin de la session par défaut
+  micOuvert = true;
   rec = new SR();
   rec.lang = "fr-FR";
   rec.interimResults = true;
@@ -1169,6 +1847,7 @@ async function startMic() {
 }
 function stopMic(erreur) {
   if (!rec) return;
+  micOuvert = false;
   const r = rec; rec = null;
   try { r.stop(); } catch {}
   cancelAnimationFrame(raf);
@@ -1263,15 +1942,16 @@ async function lancerMusiqueAuto() {
   if (config.musique?.auto === false || !playlist.length || !audio.paused) return;
   audio.play().catch(() => {
     const go = (e) => {
-      ["pointerdown", "keydown"].forEach((t) => removeEventListener(t, go, true));
+      GESTES.forEach((t) => removeEventListener(t, go, true));
       // un clic sur ▶ est géré par le bouton lui-même (sinon il relancerait puis couperait aussitôt)
       if (e.target?.closest?.("#p-play")) return;
       if (config.musique?.auto !== false && audio.paused) audio.play().catch(() => {});
     };
-    ["pointerdown", "keydown"].forEach((t) => addEventListener(t, go, { capture: true, once: true }));
+    GESTES.forEach((t) => addEventListener(t, go, { capture: true, once: true }));
   });
 }
-audio.addEventListener("play", () => player.classList.add("is-playing"));
+function pochetteMusique() { const t = playlist[track]; if (t) pochette(t.titre, t.artiste || ""); }
+audio.addEventListener("play", () => { player.classList.add("is-playing"); pochetteMusique(); });
 audio.addEventListener("pause", () => player.classList.remove("is-playing"));
 audio.addEventListener("ended", () => loadTrack(track + 1, true));
 audio.addEventListener("timeupdate", () => {
@@ -1409,6 +2089,7 @@ renderReminders();
 renderTodos();
 renderSkills();
 renderBrief();
+renderProjets();
 // données du premier écran : la barre de chargement attend qu'elles soient là (4 s au plus)
 Promise.race([Promise.allSettled([loadWeather(), chargerDonnees(), (playlistChargee = loadPlaylist()), chargerStats()]), sleep(4000)])
   .then(() => {
@@ -1452,8 +2133,12 @@ async function ecrireSalutation(attente = 0) {
 // Allumage : barre du haut, salutation, panneaux, onglets et saisie s'allument à tour de rôle.
 // rend une promesse tenue quand le dernier élément a fini de s'allumer
 function allumerPanneaux() {
-  const ordre = [".brand", ".clock", ".top-right", ".greeting", ".col-left .panel", ".tabs",
-    ".col-right .pane:not([hidden]) .panel", ".core-state", ".composer"];
+  // sur téléphone et tablette, la saisie est fixée en bas de l'écran, visible d'emblée :
+  // elle s'allume avec la salutation et non après tous les panneaux
+  const saisieFixe = matchMedia("(max-width: 1099px)").matches;
+  const ordre = [".brand", ".clock", ".top-right", ".greeting", ...(saisieFixe ? [".composer"] : []),
+    ".col-left .panel", ".tabs", ".col-right .pane:not([hidden]) .panel", ".core-state",
+    ...(saisieFixe ? [] : [".composer"])];
   let i = 0, panneaux = 0;
   for (const sel of ordre) {
     for (const el of document.querySelectorAll(sel)) {

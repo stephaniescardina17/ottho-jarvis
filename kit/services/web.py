@@ -21,7 +21,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -272,13 +272,14 @@ def _connexion(url: urllib.parse.ParseResult, timeout: float) -> http.client.HTT
     return http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
 
 
-def mcp(outil: str, arguments: dict | None = None):
+def mcp(outil: str, arguments: dict | None = None, delai: float = 15):
     corps = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                         "params": {"name": outil, "arguments": arguments or {}}})
-    c = _connexion(MCP_URL, 15)
+    c = _connexion(MCP_URL, delai)
     try:
+        # X-Jarvis-Par : le journal des projets note qu'une action vient de l'interface
         c.request("POST", MCP_URL.path, corps, {"Authorization": f"Bearer {MCP_TOKEN}",
-                                                 "Content-Type": "application/json"})
+                                                 "Content-Type": "application/json", "X-Jarvis-Par": "interface"})
         r = json.loads(c.getresponse().read())
     finally:
         c.close()
@@ -310,24 +311,47 @@ def _jour(dt: datetime) -> str:
     return "Auj." if j == 0 else "Dem." if j == 1 else JOURS[dt.weekday()]
 
 
+def _date(valeur) -> datetime | None:
+    try:
+        return datetime.fromisoformat(valeur).astimezone(TZ) if valeur else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _texte_rappel(j: dict) -> str:
+    """Le message du rappel : le texte entre guillemets s'il y en a (« Réponds uniquement par ce message :
+    « Rappel : … » »), sans le « Rappel : » du début."""
+    texte = (j.get("prompt") or j.get("name") or "").strip()
+    cites = re.findall(r"«\s*(.+?)\s*»", texte, re.S)
+    if cites:
+        texte = max(cites, key=len)
+    return re.sub(r"^rappel\s*:\s*", "", texte, flags=re.I)[:160]
+
+
 def taches_cron() -> tuple[list, list]:
+    """Rappels (tâches planifiées uniques) et routines. Un rappel envoyé aujourd'hui reste dans la liste,
+    marqué « envoye », jusqu'à minuit : sans cela il disparaît à l'instant où il part sur Telegram."""
     try:
         jobs = json.loads((HERMES / "cron" / "jobs.json").read_text(encoding="utf-8")).get("jobs", [])
     except (OSError, ValueError):
         return [], []
     rappels, routines = [], []
+    aujourdhui = datetime.now(TZ).date()
     for j in jobs:
+        sched = j.get("schedule") or {}
+        unique = sched.get("kind") != "cron" or (j.get("repeat") or {}).get("times") == 1
+        envoye = False
         if not j.get("enabled", True) or j.get("state") in ("completed", "paused"):
-            continue
-        prochain = j.get("next_run_at")
-        dt = datetime.fromisoformat(prochain).astimezone(TZ) if prochain else None
-        unique = (j.get("schedule") or {}).get("kind") != "cron" or (j.get("repeat") or {}).get("times") == 1
-        texte = (j.get("prompt") or j.get("name") or "").strip()
-        texte = re.sub(r"^(rappel\s*:\s*)", "", texte, flags=re.I)
+            fait = _date(j.get("last_run_at"))
+            if not (unique and j.get("state") == "completed" and fait and fait.date() == aujourdhui):
+                continue
+            dt, envoye = _date(sched.get("run_at")) or fait, True
+        else:
+            dt = _date(j.get("next_run_at"))
         if unique:
             if dt:
-                rappels.append({"jour": _jour(dt), "heure": dt.strftime("%H:%M"), "texte": texte[:160],
-                                "quand": dt.isoformat()})
+                rappels.append({"jour": _jour(dt), "heure": dt.strftime("%H:%M"), "texte": _texte_rappel(j),
+                                "quand": dt.isoformat(), "envoye": envoye})
         else:
             expr = (j.get("schedule") or {}).get("expr", "")
             m = re.match(r"^(\d+)\s+(\d+)\s", expr)
@@ -337,6 +361,24 @@ def taches_cron() -> tuple[list, list]:
     rappels.sort(key=lambda r: r["quand"])
     routines.sort(key=lambda r: r["heure"])
     return rappels, routines
+
+
+def rappels_par_jour() -> dict:
+    """Pour taches_lister (service MCP) : le brief du matin et le point du soir tournent sans l'outil des
+    tâches planifiées, et le service MCP ne peut pas lire jobs.json (propriétaire Hermes, mode 600)."""
+    rappels, _ = taches_cron()
+    j = datetime.now(TZ).date()
+    out = {"aujourdhui": [], "demain": [], "plus_tard": []}
+    for r in rappels:
+        d = datetime.fromisoformat(r["quand"]).date()
+        x = {"heure": r["heure"], "texte": r["texte"]}
+        if d == j:
+            out["aujourdhui"].append({**x, "envoye": r["envoye"]})
+        elif d == j + timedelta(days=1):
+            out["demain"].append(x)
+        else:
+            out["plus_tard"].append({"date": d.isoformat(), **x})
+    return out
 
 
 def memoire() -> tuple[list, list]:
@@ -353,14 +395,54 @@ def memoire() -> tuple[list, list]:
                 entrees.append(m[:300])
     attente = []
     for f in sorted((HERMES / "pending" / "memory").glob("*.json")) if (HERMES / "pending" / "memory").is_dir() else []:
+        if not ID_MEMOIRE.fullmatch(f.stem):
+            continue
         try:
             d = json.loads(f.read_text(encoding="utf-8"))
-            for op in (d.get("payload") or {}).get("operations", []):
-                if op.get("content"):
-                    attente.append(op["content"][:300])
-        except (OSError, ValueError):
+            textes = [op["content"] for op in (d.get("payload") or {}).get("operations", []) if op.get("content")]
+            texte = " · ".join(textes) or str(d.get("summary") or "")
+            if texte:
+                attente.append({"id": f.stem, "texte": texte[:300]})
+        except (OSError, ValueError, TypeError):
             continue
     return entrees, attente
+
+
+# --- Décision sur un souvenir en attente (boutons Retenir / Oublier) ---------------
+# Hermes garde les souvenirs proposés en attente (memory.write_approval) ; seul son code les applique.
+# L'interface n'a pas accès à Hermes en écriture : elle dépose une demande dans DECISIONS, l'hôte
+# (unité systemd ottho-jarvis-memoire-<profil>.path) la passe à la commande /memory approve|reject
+# d'Hermes, puis écrit la réponse dans RESULTATS. Jarvis lui-même ne peut pas appuyer sur ce bouton.
+ID_MEMOIRE = re.compile(r"[0-9a-f]{6,32}")
+DECISIONS = DONNEES / "decisions"
+RESULTATS = DONNEES / "decisions-resultats"
+ATTENTE_DECISION = 25
+
+
+def decider_memoire(id_: str, decision: str) -> dict:
+    if not ID_MEMOIRE.fullmatch(id_) or decision not in ("retenir", "oublier"):
+        raise ValueError("demande invalide")
+    if not (HERMES / "pending" / "memory" / f"{id_}.json").is_file():
+        raise LookupError("Ce souvenir n'est plus en attente.")
+    if not DECISIONS.is_dir():
+        raise RuntimeError("Validation depuis l'interface pas encore installée sur le serveur.")
+    nom = f"{int(time.time() * 1000)}-{secrets.token_hex(4)}.json"
+    tmp = DONNEES / f".{nom}"
+    tmp.write_text(json.dumps({"id": id_, "decision": decision}), encoding="utf-8")
+    os.replace(tmp, DECISIONS / nom)                 # l'hôte ne voit jamais un fichier à moitié écrit
+    journal(f"mémoire : {decision} {id_} demandé")
+    fin = time.monotonic() + ATTENTE_DECISION
+    while time.monotonic() < fin:
+        f = RESULTATS / nom
+        if f.is_file():
+            try:
+                r = json.loads(f.read_text(encoding="utf-8"))
+                f.unlink()
+                return {"ok": bool(r.get("ok")), "message": str(r.get("message", ""))[:500]}
+            except (OSError, ValueError):
+                pass
+        time.sleep(0.3)
+    raise TimeoutError("Le serveur n'a pas encore répondu : rechargez dans un instant.")
 
 
 def savoir_faire() -> list:
@@ -445,7 +527,18 @@ def donnees() -> dict:
         taches = None
     return {"rappels": rappels, "routines": routines, "souvenirs": souvenirs, "en_attente": attente,
             "savoir_faire": savoir_faire(), "taches": taches, "hermes": hermes_en_ligne(),
-            "telegram": etat_telegram(), "brief": brief_du_jour()}
+            "telegram": etat_telegram(), "brief": brief_du_jour(), **projets_et_journal()}
+
+
+def projets_et_journal() -> dict:
+    """Onglet Projets : état relevé par le service MCP (qui seul a les clés des projets) et journal des
+    directives. Rien si aucun projet n'est branché (outils absents)."""
+    try:
+        etat = mcp("projets_etat")
+        journal_ = mcp("directives_journal", {"limite": 40})
+    except Exception:  # noqa: BLE001  (pas de projet branché : outil inconnu)
+        return {"projets": [], "directives": []}
+    return {"projets": etat.get("projets", []), "directives": journal_.get("entrees", [])}
 
 
 def etat_telegram() -> str:
@@ -675,6 +768,17 @@ def favicon(demande: str = "") -> bytes:
             f'<circle cx="16" cy="16" r="5" fill="{couleur}"/></svg>').encode("utf-8")
 
 
+ICONES_PNG = {"/apple-touch-icon.png": 180, "/apple-touch-icon-precomposed.png": 180, "/pochette.png": 512}
+
+
+def icone_png(chemin: str, demande: str = "") -> bytes | None:
+    """Icône de l'écran d'accueil (180 px) ou pochette de l'écran verrouillé (512 px) : PNG opaques
+    préparés par outils/icones.py, un par couleur d'accent (demandée par la page, sinon enregistrée)."""
+    accent = demande if demande in ACCENTS else str(config_fusionnee().get("accent") or "")
+    f = STATIC / "icones" / f"{accent if accent in ACCENTS else 'cyan'}-{ICONES_PNG[chemin]}.png"
+    return f.read_bytes() if f.is_file() else None
+
+
 def consigne_interface() -> str:
     """Tu ou vous, et la façon d'appeler la personne, d'après le réglage actuel de l'interface."""
     c = config_fusionnee()
@@ -786,9 +890,19 @@ class Gestion(BaseHTTPRequestHandler):
         chemin = self.path.split("?")[0]
         if chemin == "/sante":
             return self._json(200, {"ok": True})
+        if chemin == "/interne/rappels":
+            # pour le service MCP, sur le réseau Docker seulement : jeton MCP, et rien de ce qui passe par Traefik
+            jeton = self.headers.get("Authorization", "").encode()
+            if self.headers.get("X-Forwarded-For") or not hmac.compare_digest(jeton, f"Bearer {MCP_TOKEN}".encode()):
+                return self._envoyer(404, b"{}")
+            return self._json(200, rappels_par_jour())
         if chemin == "/favicon.svg":                     # public : l'onglet de la page de connexion en a besoin
             c = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("c", [""])[0]
             return self._envoyer(200, favicon(c), "image/svg+xml")
+        if chemin in ICONES_PNG:                         # public aussi : iOS les demande sans cookie
+            c = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("c", [""])[0]
+            png = icone_png(chemin, c)
+            return self._envoyer(200, png, "image/png") if png else self._envoyer(404, b"{}")
         if chemin in ("/connexion.js", "/securite.js"):
             return self._envoyer(200, (PAGE_CONNEXION.parent / chemin.lstrip("/")).read_bytes(),
                                  "text/javascript; charset=utf-8")
@@ -896,6 +1010,31 @@ class Gestion(BaseHTTPRequestHandler):
                 return self._json(code, {"erreur": str(e)})
         if chemin == "/api/musique":
             return self._musique()
+        if chemin == "/api/memoire":
+            try:
+                d = self._lire_json(500)
+                return self._json(200, decider_memoire(str(d.get("id", "")), str(d.get("decision", ""))))
+            except ValueError:
+                return self._json(400, {"erreur": "requête invalide"})
+            except LookupError as e:
+                return self._json(404, {"erreur": str(e)})
+            except RuntimeError as e:
+                return self._json(503, {"erreur": str(e)})
+            except TimeoutError as e:
+                return self._json(504, {"erreur": str(e)})
+            except OSError:
+                return self._json(503, {"erreur": "Demande impossible à enregistrer sur le serveur."})
+        if chemin == "/api/projets/action":
+            try:
+                d = self._lire_json(500)
+                return self._json(200, mcp("projet_action", {"projet": str(d["projet"])[:30],
+                                                             "action": str(d["action"])[:40]}, 40))
+            except (KeyError, ValueError) as e:
+                return self._json(400, {"erreur": str(e)[:200]})
+            except RuntimeError as e:
+                return self._json(409, {"erreur": str(e)[:200]})
+            except OSError:
+                return self._json(503, {"erreur": "Service des projets injoignable."})
         if chemin == "/api/taches/cocher":
             try:
                 d = self._lire_json(2000)

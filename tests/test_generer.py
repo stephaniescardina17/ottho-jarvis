@@ -57,6 +57,15 @@ class TestValidation(unittest.TestCase):
 
 
 class TestPersonnalite(unittest.TestCase):
+    def test_accord_au_feminin(self):
+        c = generer.charger(config("config-stephanie.json"))
+        c["second_cerveau"]["depot"] = True
+        self.assertIn("le demande elle-même", generer.soul(c))
+        c["utilisateur"]["civilite"] = "Madame"
+        s = generer.soul(c)
+        self.assertIn("le demande elle-même", s)
+        self.assertNotIn("lui-même", s)
+
     def test_vouvoiement_madame(self):
         s = generer.soul(generer.charger(config("config-stephanie.json")))
         self.assertIn("**vouvoies** Stéphanie", s)

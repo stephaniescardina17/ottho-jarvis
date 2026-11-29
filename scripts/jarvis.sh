@@ -13,6 +13,10 @@
 #   jarvis.sh envoyer-son NOM FICHIER PROFIL
 #                                   son personnel joué tel quel à la place du son livré
 #                                   (sphere, element, frappe, tic, complet, fin), dans data/web/sons/
+#   jarvis.sh recuperer-depot DOSSIER [PROFIL] [--discret]
+#                                   copie les pages de la boîte d'envoi du second cerveau
+#                                   (recherches déposées par l'assistant) dans DOSSIER, par
+#                                   exemple le dossier raw/ du cerveau, puis les range côté VPS
 #   jarvis.sh run COMMANDE…         lance « ottho-jarvis COMMANDE… » sur le VPS (sudo)
 #   jarvis.sh cmd COMMANDE…         affiche la commande à lancer soi-même (saisie de secrets)
 #
@@ -140,6 +144,33 @@ case "${1:-}" in
     ssh "${ssh_opts[@]}" "$H" "sudo test -d $BASE" < /dev/null || { echo "Interface du profil $P absente : installe-la d'abord." >&2; exit 2; }
     ssh "${ssh_opts[@]}" "$H" "sudo install -d -m 700 -o \$(sudo stat -c %u $BASE) -g \$(sudo stat -c %g $BASE) $BASE/sons && sudo find $BASE/sons -maxdepth 1 -type f -name '$NOMSON.*' ! -name '$NOMSON.$EXT' -delete && sudo tee $BASE/sons/$NOMSON.$EXT >/dev/null && sudo chown --reference=$BASE $BASE/sons/$NOMSON.$EXT && sudo chmod 640 $BASE/sons/$NOMSON.$EXT" < "$F"
     echo "Son personnel déposé : $NOMSON.$EXT ($(( TAILLE / 1024 )) Ko). Il remplace le son livré au prochain chargement de l'interface."
+    ;;
+  recuperer-depot)
+    # boîte d'envoi du VPS → DOSSIER (jamais d'écrasement), puis rangement dans envoyes/ côté VPS
+    shift; DISCRET=0; ARGS=()
+    for a in "$@"; do [[ "$a" == "--discret" ]] && DISCRET=1 || ARGS+=("$a"); done
+    DEST="${ARGS[0]:-}"; P="${ARGS[1]:-jarvis}"
+    [[ -d "$DEST" ]] || { echo "usage : jarvis.sh recuperer-depot DOSSIER [PROFIL] [--discret] (DOSSIER doit exister)" >&2; exit 2; }
+    [[ "$P" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || { echo "Profil invalide : $P" >&2; exit 2; }
+    H="$(cible)"; BIN=/opt/ottho-jarvis/bin/ottho-jarvis
+    NOMS="$(ssh "${ssh_opts[@]}" -o BatchMode=yes "$H" "sudo $BIN depot-lister $P" < /dev/null | tr -d '\r')"
+    RECUS=()
+    while IFS= read -r N; do
+      [[ "$N" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]{1,70}\.md$ ]] || continue
+      F="$DEST/$P-$N"; TMP="$DEST/.$P-$N.part"
+      ssh "${ssh_opts[@]}" -o BatchMode=yes "$H" "sudo $BIN depot-lire $P $N" < /dev/null > "$TMP" || { rm -f -- "$TMP"; continue; }
+      if [[ -e "$F" ]] && ! cmp -s "$TMP" "$F"; then   # même nom, autre contenu : on garde les deux
+        I=2; while [[ -e "${F%.md}-$I.md" ]]; do I=$((I + 1)); done; F="${F%.md}-$I.md"
+      fi
+      mv -f -- "$TMP" "$F"
+      RECUS+=("$N")
+    done <<< "$NOMS"
+    if (( ${#RECUS[@]} )); then
+      ssh "${ssh_opts[@]}" -o BatchMode=yes "$H" "sudo $BIN depot-envoye $P ${RECUS[*]}" < /dev/null > /dev/null
+      echo "${#RECUS[@]} page(s) déposée(s) par l'assistant ($P) copiée(s) dans $DEST, à ingérer : ${RECUS[*]}"
+    elif (( ! DISCRET )); then
+      echo "Aucune page en attente dans la boîte d'envoi de $P."
+    fi
     ;;
   run)
     shift; H="$(cible)"

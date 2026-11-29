@@ -13,8 +13,10 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 RACINE = Path(__file__).resolve().parents[1]
 KIT = RACINE / "kit"
@@ -88,9 +90,20 @@ class TestServices(unittest.TestCase):
         (t / "hermes/cron").mkdir(parents=True)
         (t / "hermes/memories").mkdir()
         (t / "hermes/skills").mkdir()
+        maintenant = datetime.now(ZoneInfo("Europe/Paris"))
+        demain = (maintenant + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
         (t / "hermes/cron/jobs.json").write_text(json.dumps({"jobs": [
             {"name": "brief-du-matin", "schedule": {"kind": "cron", "expr": "30 7 * * *"}, "repeat": {}, "enabled": True,
-             "next_run_at": "2030-01-02T07:30:00+01:00", "deliver": "telegram"}]}), encoding="utf-8")
+             "next_run_at": "2030-01-02T07:30:00+01:00", "deliver": "telegram"},
+            # rappel déjà envoyé aujourd'hui (Hermes le passe en completed) : reste affiché, marqué envoyé
+            {"name": "Rappel visite", "schedule": {"kind": "once", "run_at": maintenant.isoformat()}, "repeat": {"times": 1},
+             "enabled": False, "state": "completed", "next_run_at": None, "last_run_at": maintenant.isoformat(),
+             "prompt": "Réponds uniquement par ce message, tel quel : « Rappel : visite chez grand-père. »"},
+            # envoyé hier : n'apparaît plus
+            {"name": "Rappel ancien", "schedule": {"kind": "once"}, "repeat": {"times": 1}, "enabled": False,
+             "state": "completed", "last_run_at": (maintenant - timedelta(days=1)).isoformat(), "prompt": "Rappel : ancien"},
+            {"name": "Rappel garage", "schedule": {"kind": "once"}, "repeat": {"times": 1}, "enabled": True,
+             "state": "scheduled", "next_run_at": demain.isoformat(), "prompt": "Rappel : appeler le garage"}]}), encoding="utf-8")
         # configuration publique générée pour Alfred (tutoiement, prénom)
         sortie = t / "gen"
         generer.generer(json.loads((KIT / "exemples/config-minimale.json").read_text(encoding="utf-8")), sortie)
@@ -112,7 +125,8 @@ class TestServices(unittest.TestCase):
         base = {**os.environ, "JARVIS_MCP_TOKEN": JETON, "PYTHONIOENCODING": "utf-8"}
         cls.procs = [
             subprocess.Popen([sys.executable, "-I", str(KIT / "services/serveur.py")], env={
-                **base, "JARVIS_PORT": str(cls.p_mcp), "SAVOIR_DIR": str(t / "savoir"), "DATA_DIR": str(t / "data")},
+                **base, "JARVIS_PORT": str(cls.p_mcp), "SAVOIR_DIR": str(t / "savoir"), "DATA_DIR": str(t / "data"),
+                "RAPPELS_URL": f"http://127.0.0.1:{cls.p_web}/interne/rappels"},
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
             subprocess.Popen([sys.executable, "-I", str(KIT / "services/serveur.py")], env={
                 **base, "JARVIS_PORT": str(cls.p_vide), "SAVOIR_DIR": str(t / "vide"), "DATA_DIR": str(t / "data2")},
@@ -157,6 +171,26 @@ class TestServices(unittest.TestCase):
         s, _, _ = requete(self.p_mcp, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         self.assertEqual(s, 401)
 
+    def test_rappels(self):
+        # le brief et le point du soir n'ont pas l'outil des tâches planifiées : taches_lister donne les rappels
+        r = self.mcp(self.p_mcp, "tools/call", {"name": "taches_lister", "arguments": {}})
+        rap = json.loads(r["content"][0]["text"])["rappels"]
+        self.assertEqual(rap["aujourdhui"], [{"heure": rap["aujourdhui"][0]["heure"], "texte": "visite chez grand-père.", "envoye": True}])
+        self.assertEqual(rap["demain"], [{"heure": "09:00", "texte": "appeler le garage"}])
+        # service sans RAPPELS_URL (pas d'interface) : pas de champ rappels
+        r = self.mcp(self.p_vide, "tools/call", {"name": "taches_lister", "arguments": {}})
+        self.assertNotIn("rappels", json.loads(r["content"][0]["text"]))
+        # route interne : jeton MCP exigé, et jamais à travers Traefik
+        self.assertEqual(requete(self.p_web, "GET", "/interne/rappels")[0], 404)
+        self.assertEqual(requete(self.p_web, "GET", "/interne/rappels", entetes={
+            "Authorization": f"Bearer {JETON}", "X-Forwarded-For": "203.0.113.5"})[0], 404)
+        # interface : le rappel envoyé reste, marqué
+        s, _, r = requete(self.p_web, "POST", "/api/connexion", {"mot_de_passe": MDP})
+        cookie = r.getheader("Set-Cookie").split(";")[0]
+        d = json.loads(requete(self.p_web, "GET", "/api/donnees", entetes={"Cookie": cookie})[1])
+        self.assertEqual([(x["texte"], x["envoye"]) for x in d["rappels"]],
+                         [("visite chez grand-père.", True), ("appeler le garage", False)])
+
     def test_connexion_personnalisee_et_protegee(self):
         s, page, _ = requete(self.p_web, "GET", "/")
         self.assertEqual(s, 200)
@@ -200,6 +234,16 @@ class TestServices(unittest.TestCase):
         self.assertIn(b"#ffb547", ico)
         s, ico, _ = requete(self.p_web, "GET", "/favicon.svg?c=%3Cscript%3E")
         self.assertNotIn(b"script", ico)
+        # icône de l'écran d'accueil et pochette de l'écran verrouillé : PNG opaques, publics
+        for chemin, taille in (("/apple-touch-icon.png", 180), ("/pochette.png?c=ambre", 512),
+                               ("/apple-touch-icon.png?c=%3Cscript%3E", 180)):
+            s, png, r = requete(self.p_web, "GET", chemin)
+            self.assertEqual((s, r.getheader("Content-Type")), (200, "image/png"))
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(int.from_bytes(png[16:20], "big"), taille)
+            self.assertEqual(png[25], 2)                                   # RGB : aucune transparence
+        self.assertNotEqual(requete(self.p_web, "GET", "/pochette.png?c=ambre")[1],
+                            requete(self.p_web, "GET", "/pochette.png?c=cyan")[1])
         s, data, _ = requete(self.p_web, "POST", "/api/chat", {"messages": [
             {"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}]},
             {"Cookie": cookie})

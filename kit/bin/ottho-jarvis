@@ -8,14 +8,26 @@
   ottho-jarvis jeton-telegram PROFIL          saisie masquée du jeton du bot (terminal de la personne)
   ottho-jarvis mot-de-passe PROFIL            saisie masquée du mot de passe de l'interface
                                               (ferme toutes les sessions ouvertes)
+  ottho-jarvis cle-perplexity PROFIL          saisie masquée de la clé API Perplexity (outil
+                                              recherche_web), puis redémarre <profil>-services
+  ottho-jarvis decisions-memoire PROFIL      applique les souvenirs retenus ou oubliés depuis
+                                              l'interface (lancé par systemd, pas à la main)
+  ottho-jarvis depot-lister PROFIL            pages en attente dans la boîte d'envoi du second cerveau
+  ottho-jarvis depot-lire PROFIL NOM          contenu d'une page de la boîte d'envoi
+  ottho-jarvis depot-envoye PROFIL NOM…       range les pages récupérées dans depot-cerveau/envoyes/
   ottho-jarvis deux-facteurs-couper PROFIL    coupe la double authentification de l'interface
                                               (téléphone perdu sans code de secours) et ferme
                                               toutes les sessions
   ottho-jarvis verifier PROFIL                contrôles réels (JSON)
   ottho-jarvis statut PROFIL                  état sans rien modifier (JSON)
+  ottho-jarvis projets PROFIL                 projets branchés et agents cadres (JSON, sans secret)
   ottho-jarvis desinstaller PROFIL [--profil-hermes]
-                                              arrête les conteneurs (données gardées) ; avec
-                                              --profil-hermes, supprime aussi le profil Hermes
+                                              débranche les agents cadres, arrête les conteneurs
+                                              (données gardées) ; avec --profil-hermes, supprime
+                                              aussi le profil Hermes
+
+Projets et agents cadres : references/maitre-cadres.md. installer branche les projets de la
+configuration et retire exactement ce qu'il avait ajouté chez ceux qui n'y sont plus.
 
 Aucun secret n'est jamais affiché. Bibliothèque standard Python seulement.
 """
@@ -100,6 +112,37 @@ def ecrire_env(f: Path, valeurs: dict, uid: int = 0, gid: int = 0) -> None:
     tmp.replace(f)
 
 
+def retirer_env(f: Path, cles: list) -> bool:
+    """Retire des clés d'un .env (les autres lignes, droits et propriétaire restent)."""
+    if not f.exists():
+        return False
+    lignes = f.read_text(encoding="utf-8").splitlines()
+    gardees = [l for l in lignes if l.partition("=")[0].strip() not in cles or l.lstrip().startswith("#")]
+    if len(gardees) == len(lignes):
+        return False
+    st = f.stat()
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text("\n".join(gardees) + "\n", encoding="utf-8")
+    os.chmod(tmp, st.st_mode & 0o777)
+    _chown(tmp, st.st_uid, st.st_gid)
+    tmp.replace(f)
+    return True
+
+
+def lire_json(f: Path, defaut):
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return defaut
+
+
+def ecrire_json(f: Path, valeur, mode: int = 0o640) -> None:
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text(json.dumps(valeur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, mode)
+    tmp.replace(f)
+
+
 def config_instance(profil: str) -> dict:
     f = INSTANCES / profil / "jarvis.config.json"
     if not f.exists():
@@ -108,7 +151,11 @@ def config_instance(profil: str) -> dict:
 
 
 def hermes(c: dict, *args: str, check: bool = True, entree: str | None = None) -> subprocess.CompletedProcess:
-    h = c["hermes"]
+    return dans_hermes(c["hermes"], *args, check=check, entree=entree)
+
+
+def dans_hermes(h: dict, *args: str, check: bool = True, entree: str | None = None) -> subprocess.CompletedProcess:
+    """Commande dans un conteneur Hermes ({conteneur, donnees}), avec l'identité de ses données."""
     uid, gid = proprietaire(Path(h["donnees"]))
     return sh(["docker", "exec", "-i", "-u", f"{uid}:{gid}", "-e", "HOME=/opt/data", h["conteneur"], *args],
               check=check, entree=entree)
@@ -208,11 +255,188 @@ def sauvegarder(c: dict) -> Path:
         for chemin in [racine / ".env", racine / "config.yaml", racine / "profiles" / pr / "config.yaml",
                        racine / "profiles" / pr / "SOUL.md", racine / "profiles" / pr / ".env",
                        racine / "profiles" / pr / "cron" / "jobs.json", INSTANCES / pr / "compose.yml",
-                       INSTANCES / pr / ".env", INSTANCES / pr / "jarvis.config.json"]:
+                       INSTANCES / pr / ".env", INSTANCES / pr / "jarvis.config.json",
+                       INSTANCES / pr / "projets-installes.json", *fichiers_cadres(c)]:
             if chemin.exists():
                 t.add(chemin, arcname=str(chemin).lstrip("/"))
     os.chmod(f, 0o600)
     return f
+
+
+# --- Projets et agents cadres (references/maitre-cadres.md) -------------------------------
+# L'assistant est l'agent maître : il lit l'état des projets, donne des directives à leurs cadres par
+# l'API Hermes et reçoit leurs rapports. Chez chaque cadre, le kit ajoute une clé d'API (s'il n'en a
+# pas), un jeton de rapport, le serveur MCP « jarvis-maitre » et un bloc balisé dans son SOUL.md ; il
+# note dans projets-installes.json ce qu'il a ajouté, pour retirer exactement cela.
+
+DEBUT_BLOC = "<!-- ottho-jarvis:maitre debut : bloc géré par ottho-jarvis, retiré avec le projet -->"
+FIN_BLOC = "<!-- ottho-jarvis:maitre fin -->"
+BLOC_CADRE = re.compile(r"\n*" + re.escape(DEBUT_BLOC) + r".*?" + re.escape(FIN_BLOC) + r"\n?", re.S)
+
+CADRE_YAML = r'''
+import json, os, shutil, sys, tempfile
+from ruamel.yaml import YAML
+mode, chemin, opts = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+y = YAML()
+y.preserve_quotes = True
+with open(chemin, encoding="utf-8") as f:
+    cfg = y.load(f) or {}
+NOM, TS = "jarvis-maitre", "mcp-jarvis-maitre"
+res = {"api_server_cree": False, "change": False}
+pt = cfg.get("platform_toolsets")
+if mode == "brancher":
+    srv = cfg.get("mcp_servers")
+    if srv is None:
+        srv = cfg["mcp_servers"] = {}
+    voulu = {"url": opts["url"], "headers": {"Authorization": "Bearer ${JARVIS_MAITRE_TOKEN}"},
+             "timeout": 30, "connect_timeout": 10, "tools": {"resources": False, "prompts": False}}
+    if json.dumps(srv.get(NOM), sort_keys=True, default=str) != json.dumps(voulu, sort_keys=True):
+        srv[NOM] = voulu
+        res["change"] = True
+    if isinstance(pt, dict):
+        if "api_server" not in pt and isinstance(pt.get("telegram"), list):
+            pt["api_server"] = [x for x in pt["telegram"] if x != "vision"]
+            res["api_server_cree"] = res["change"] = True
+        for v in pt.values():
+            if isinstance(v, list) and TS not in v:
+                v.append(TS)
+                res["change"] = True
+else:
+    srv = cfg.get("mcp_servers") or {}
+    if NOM in srv:
+        del srv[NOM]
+        res["change"] = True
+    if isinstance(pt, dict):
+        if opts.get("api_server_cree") and "api_server" in pt:
+            del pt["api_server"]
+            res["change"] = True
+        for v in pt.values():
+            if isinstance(v, list) and TS in v:
+                v.remove(TS)
+                res["change"] = True
+if res["change"]:
+    if not os.path.exists(chemin + ".bak-ottho-jarvis"):
+        shutil.copy2(chemin, chemin + ".bak-ottho-jarvis")
+    droits = os.stat(chemin).st_mode & 0o777
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(chemin))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        y.dump(cfg, f)
+    os.chmod(tmp, droits)
+    os.replace(tmp, chemin)
+print(json.dumps(res))
+'''
+
+
+def dossier_cadre(cadre: dict) -> Path:
+    return Path(cadre["donnees"]) / "profiles" / cadre["profil"]
+
+
+def fichiers_cadres(c: dict) -> list:
+    """Fichiers des cadres branchés ou à retirer (pour la sauvegarde avant écriture)."""
+    cadres = [p["cadre"] for p in c.get("projets", [])]
+    cadres += list(lire_json(INSTANCES / c["hermes"]["profil"] / "projets-installes.json", {}).values())
+    return [dossier_cadre(x) / f for x in cadres for f in ("SOUL.md", "config.yaml", ".env")]
+
+
+def changer_bloc(f: Path, texte: str | None) -> bool:
+    """Pose (ou retire, texte None) le bloc balisé du SOUL.md d'un cadre ; le reste du fichier ne change pas."""
+    avant = f.read_text(encoding="utf-8") if f.exists() else ""
+    apres = BLOC_CADRE.sub("\n", avant).rstrip("\n") + "\n"
+    if texte is not None:
+        apres += f"\n{DEBUT_BLOC}\n{texte.rstrip()}\n{FIN_BLOC}\n"
+    if apres == avant:
+        return False
+    st = f.stat()
+    tmp = f.with_name(f.name + ".tmp-ottho-jarvis")
+    tmp.write_text(apres, encoding="utf-8")
+    os.chmod(tmp, st.st_mode & 0o777)
+    _chown(tmp, st.st_uid, st.st_gid)
+    tmp.replace(f)
+    return True
+
+
+def cadre_yaml(cadre: dict, mode: str, opts: dict) -> dict:
+    r = dans_hermes(cadre, PYTHON_HERMES, "-c", CADRE_YAML, mode,
+                    f"/opt/data/profiles/{cadre['profil']}/config.yaml", json.dumps(opts))
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def brancher_projets(c: dict, gen: Path) -> tuple[dict, bool]:
+    """Branche chaque projet de la configuration ; renvoie les clés de l'instance et s'il faut redémarrer Hermes."""
+    pr, inst = c["hermes"]["profil"], INSTANCES / c["hermes"]["profil"]
+    installes = lire_json(inst / "projets-installes.json", {})
+    env_inst = lire_env(inst / ".env")
+    cles, redemarrage = {}, False
+    for p in c["projets"]:
+        pid, cad = p["id"], p["cadre"]
+        dossier = dossier_cadre(cad)
+        if not (dossier / "config.yaml").exists():
+            raise SystemExit(f"Projet {pid} : profil du cadre introuvable ({dossier}). Rien n'a été écrit pour ce projet.")
+        trace = {"cle_ajoutee": False, "api_server_cree": False, **installes.get(pid, {}),
+                 "profil": cad["profil"], "conteneur": cad["conteneur"], "donnees": cad["donnees"]}
+        env_c = lire_env(dossier / ".env")
+        ajout = {}
+        if not env_c.get("API_SERVER_KEY"):
+            ajout["API_SERVER_KEY"] = secrets.token_hex(32)
+            trace["cle_ajoutee"] = True
+        # le jeton de rapport survit à une installation interrompue : celui du cadre est repris
+        retour = env_inst.get(generer.cle_env(pid, "RETOUR")) or env_c.get("JARVIS_MAITRE_TOKEN") or secrets.token_hex(32)
+        if env_c.get("JARVIS_MAITRE_TOKEN") != retour:
+            ajout["JARVIS_MAITRE_TOKEN"] = retour
+        if ajout:
+            ecrire_env(dossier / ".env", ajout, *proprietaire(dossier / ".env") if (dossier / ".env").exists()
+                       else proprietaire(Path(cad["donnees"])))
+            redemarrage = True
+        cles[generer.cle_env(pid, "CLE")] = ajout.get("API_SERVER_KEY") or env_c["API_SERVER_KEY"]
+        cles[generer.cle_env(pid, "RETOUR")] = retour
+        if p["etat"] and p["etat"]["jeton_cadre"]:
+            jeton = env_c.get(p["etat"]["jeton_cadre"])
+            if jeton:
+                cles[generer.cle_env(pid, "JETON")] = jeton
+            else:
+                ok(f"{pid} : {p['etat']['jeton_cadre']} absent du .env du cadre, état du projet lu sans jeton")
+        r = cadre_yaml(cad, "brancher", {"url": f"http://{pr}-services:8710/cadres/mcp"})
+        trace["api_server_cree"] = trace["api_server_cree"] or r["api_server_cree"]
+        redemarrage = redemarrage or r["change"]
+        changer_bloc(dossier / "SOUL.md", (gen / "cadres" / f"{pid}.md").read_text(encoding="utf-8"))
+        installes[pid] = trace
+        ok(f"{p['nom']} : cadre {cad['profil']} branché" + (" (clé d'API créée)" if "API_SERVER_KEY" in ajout else ""))
+    for pid in [x for x in installes if x not in {p["id"] for p in c["projets"]}]:
+        retirer_projet(pid, installes.pop(pid))
+        retirer_env(inst / ".env", [generer.cle_env(pid, q) for q in ("CLE", "RETOUR", "JETON")])
+        redemarrage = True
+        ok(f"{pid} : retiré (journal des directives gardé)")
+    ecrire_json(inst / "projets-installes.json", installes, 0o600)
+    if not c["projets"] and not installes:
+        ok("aucun projet branché")
+    return cles, redemarrage
+
+
+def retirer_projet(pid: str, trace: dict) -> None:
+    """Enlève chez le cadre ce que brancher_projets avait ajouté, et seulement cela."""
+    dossier = dossier_cadre(trace)
+    if not (dossier / "config.yaml").exists():
+        ok(f"{pid} : profil du cadre déjà absent ({dossier})")
+        return
+    cadre_yaml(trace, "debrancher", {"api_server_cree": trace.get("api_server_cree", False)})
+    if (dossier / "SOUL.md").exists():
+        changer_bloc(dossier / "SOUL.md", None)
+    retirer_env(dossier / ".env", ["JARVIS_MAITRE_TOKEN"] + (["API_SERVER_KEY"] if trace.get("cle_ajoutee") else []))
+
+
+def projets(profil: str) -> dict:
+    c = config_instance(profil)
+    inst = INSTANCES / profil
+    env, installes = lire_env(inst / ".env"), lire_json(inst / "projets-installes.json", {})
+    s = {"branches": [{"id": p["id"], "nom": p["nom"], "cadre": p["cadre"]["profil"],
+                       "etat": p["etat"]["mcp"] if p["etat"] else None,
+                       "installe": p["id"] in installes,
+                       "cle_api_creee_par_le_kit": installes.get(p["id"], {}).get("cle_ajoutee", False),
+                       "cles_presentes": all(env.get(generer.cle_env(p["id"], q)) for q in ("CLE", "RETOUR"))}
+                      for p in c["projets"]],
+         "a_retirer": sorted(set(installes) - {p["id"] for p in c["projets"]})}
+    print(json.dumps(s, ensure_ascii=False, indent=1))
+    return s
 
 
 def installer(config_path: str) -> dict:
@@ -249,7 +473,7 @@ def installer(config_path: str) -> dict:
     ok(str(gen))
 
     etape("Services (conteneurs)")
-    for f in ("serveur.py", "web.py", "qr.py", "politesse.py", "voix.py", "connexion.html", "connexion.js", "securite.html", "securite.js", "Dockerfile", "Dockerfile.voix"):
+    for f in ("serveur.py", "projets.py", "web.py", "qr.py", "politesse.py", "voix.py", "connexion.html", "connexion.js", "securite.html", "securite.js", "Dockerfile", "Dockerfile.voix"):
         shutil.copy2(KIT / "services" / f, inst / f)
     (inst / "voix-pocket").mkdir(exist_ok=True)        # voix exportées pour Pocket TTS
     for f in (KIT / "services" / "voix-pocket").iterdir():
@@ -268,6 +492,10 @@ def installer(config_path: str) -> dict:
     for p in (inst / "data" / "web", inst / "data" / "web" / "musique"):
         _chown(p, uid, gid)
     os.chmod(inst / "data" / "web", 0o700)
+    for p in (inst / "data" / "web" / "decisions", inst / "data" / "web" / "decisions-resultats"):
+        p.mkdir(exist_ok=True)                           # boutons Retenir / Oublier des souvenirs
+        _chown(p, uid, gid)
+        os.chmod(p, 0o700)
     env = lire_env(inst / ".env")
     nouveaux = {k: secrets.token_hex(32) for k in ("JARVIS_MCP_TOKEN", "JARVIS_API_KEY", "SESSION_SECRET") if not env.get(k)}
     ecrire_env(inst / ".env", nouveaux)
@@ -321,6 +549,15 @@ def installer(config_path: str) -> dict:
         else:
             ok("déjà en place")
 
+    etape("Projets et agents cadres")
+    cles, redem = brancher_projets(c, gen)
+    shutil.copy2(gen / "projets.json", inst / "projets.json")
+    os.chmod(inst / "projets.json", 0o644)
+    env = lire_env(inst / ".env")
+    if any(env.get(k) != v for k, v in cles.items()):
+        ecrire_env(inst / ".env", {k: v for k, v in cles.items() if env.get(k) != v})
+    redemarrage = redemarrage or redem
+
     etape("Construction et démarrage des conteneurs")
     r = subprocess.run(["docker", "compose", "build", "-q"], cwd=inst, capture_output=True, text=True, timeout=900)
     if r.returncode:
@@ -329,6 +566,10 @@ def installer(config_path: str) -> dict:
     if r.returncode:
         raise SystemExit("Démarrage impossible :\n" + r.stderr[-800:])
     ok("conteneurs lancés")
+    if i["active"]:
+        etape("Souvenirs validés depuis l'interface")
+        ok(f"unité {unite_memoire(pr)}.path active" if installer_unite_memoire(pr)
+           else "systemd absent : souvenirs à valider sur Telegram (/memory approve)")
 
     etape("Routines")
     existants = hermes(c, "hermes", "-p", pr, "cron", "list", check=False).stdout
@@ -376,6 +617,166 @@ def jeton_telegram(profil: str) -> None:
     f = racine / "profiles" / profil / ".env"
     ecrire_env(f, {"TELEGRAM_BOT_TOKEN": jeton}, *proprietaire(racine))
     print("Jeton enregistré (non affiché). Hermes devra redémarrer pour connecter le bot.")
+
+
+def cle_perplexity(profil: str) -> None:
+    """Clé de l'API Perplexity, gardée dans le .env de l'instance (lu par <profil>-services seulement)."""
+    config_instance(profil)
+    cle = getpass.getpass("Colle ta clé API Perplexity (pplx-…), puis Entrée : ").strip()
+    if not re.match(r"^pplx-[A-Za-z0-9_-]{20,200}$", cle):
+        raise SystemExit("Ce n'est pas une clé Perplexity valide (format pplx-…). Rien n'a été écrit.")
+    inst = INSTANCES / profil
+    ecrire_env(inst / ".env", {"PERPLEXITY_API_KEY": cle})
+    r = subprocess.run(["docker", "compose", "up", "-d", "--force-recreate", "services"], cwd=inst,
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        raise SystemExit("Clé enregistrée, mais le redémarrage des services a échoué :\n" + r.stderr[-400:])
+    print(f"Clé enregistrée (non affichée). {profil}-services a redémarré avec l'outil recherche_web.")
+
+
+# --- Souvenirs en attente : boutons Retenir / Oublier de l'interface -----------------------
+# Hermes garde chaque souvenir proposé en attente (memory.write_approval). L'interface, sans accès en
+# écriture à Hermes, dépose une demande dans data/web/decisions/ ; l'unité systemd
+# ottho-jarvis-memoire-<profil>.path lance alors « decisions-memoire », qui applique la décision
+# avec le code d'Hermes lui-même (celui de /memory approve|reject sur Telegram : mêmes plafonds,
+# même contrôle), puis répond dans data/web/decisions-resultats/. Les demandes sont traitées comme
+# venant de l'extérieur : nom, taille, type de fichier, identifiant et décision sont contrôlés.
+
+NOM_DECISION = re.compile(r"\d{10,16}-[0-9a-f]{8}\.json")
+ID_MEMOIRE = re.compile(r"[0-9a-f]{6,32}")
+VERBES_MEMOIRE = {"retenir": "approve", "oublier": "reject"}
+DECIDER_MEMOIRE = r'''
+import json, os, sys
+os.environ["HERMES_HOME"] = sys.argv[1]
+sys.path.insert(0, "/opt/hermes")
+from hermes_cli.write_approval_commands import handle_pending_subcommand
+from tools import write_approval as wa
+from tools.memory_tool import load_on_disk_store
+verbe, id_ = sys.argv[2], sys.argv[3]
+if not wa.get_pending(wa.MEMORY, id_):
+    print(json.dumps({"ok": False, "absent": True, "message": ""}))
+    sys.exit(0)
+store = load_on_disk_store() if verbe == "approve" else None
+sortie = handle_pending_subcommand(wa.MEMORY, [verbe, id_], memory_store=store) or ""
+print(json.dumps({"ok": wa.get_pending(wa.MEMORY, id_) is None, "absent": False, "message": sortie}))
+'''
+
+
+def unite_memoire(profil: str) -> str:
+    return f"ottho-jarvis-memoire-{profil}"
+
+
+def installer_unite_memoire(profil: str) -> bool:
+    """Unités systemd qui traitent les décisions dès qu'une demande arrive. Faux sans systemd."""
+    if not Path("/run/systemd/system").is_dir():
+        return False
+    nom, dossier = unite_memoire(profil), INSTANCES / profil / "data" / "web" / "decisions"
+    Path(f"/etc/systemd/system/{nom}.service").write_text(
+        "[Unit]\n"
+        f"Description=J.A.R.V.I.S. ({profil}) : souvenirs retenus ou oubliés depuis l'interface\n\n"
+        "[Service]\nType=oneshot\n"
+        f"ExecStart={KIT / 'bin' / 'ottho-jarvis'} decisions-memoire {profil}\n"
+        "TimeoutStartSec=120\n", encoding="utf-8")
+    Path(f"/etc/systemd/system/{nom}.path").write_text(
+        "[Unit]\n"
+        f"Description=J.A.R.V.I.S. ({profil}) : demandes de l'interface sur les souvenirs en attente\n\n"
+        f"[Path]\nDirectoryNotEmpty={dossier}\nUnit={nom}.service\n\n"
+        "[Install]\nWantedBy=multi-user.target\n", encoding="utf-8")
+    sh(["systemctl", "daemon-reload"])
+    sh(["systemctl", "enable", "--now", f"{nom}.path"])
+    return True
+
+
+def _ecrire_resultat(dossier: Path, nom: str, res: dict, uid: int, gid: int) -> None:
+    tmp = dossier / f".{nom}"
+    tmp.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+    _chown(tmp, uid, gid)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dossier / nom)
+
+
+def decisions_memoire(profil: str) -> None:
+    """Applique les demandes déposées par l'interface (lancé par l'unité systemd)."""
+    c = config_instance(profil)
+    web = INSTANCES / profil / "data" / "web"
+    dossier, resultats, rejetees = web / "decisions", web / "decisions-resultats", web / "decisions-rejetees"
+    if not dossier.is_dir():
+        return
+    uid, gid = proprietaire(web)
+    maison = f"/opt/data/profiles/{c['hermes']['profil']}"
+    for p in resultats.glob("*.json") if resultats.is_dir() else []:      # réponses jamais lues
+        if time.time() - p.lstat().st_mtime > 600:
+            p.unlink(missing_ok=True)
+    for f in sorted(dossier.iterdir()):
+        demande = None
+        try:
+            if NOM_DECISION.fullmatch(f.name) and f.is_file() and not f.is_symlink() and f.lstat().st_size <= 500:
+                fd = os.open(f, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, encoding="utf-8") as h:
+                    demande = json.loads(h.read(1000))
+        except (OSError, ValueError):
+            demande = None
+        id_ = demande.get("id") if isinstance(demande, dict) else None
+        decision = demande.get("decision") if isinstance(demande, dict) else None
+        if not (isinstance(id_, str) and ID_MEMOIRE.fullmatch(id_) and decision in VERBES_MEMOIRE):
+            # demande illisible : mise de côté (rien n'est supprimé), le dossier doit se vider
+            rejetees.mkdir(exist_ok=True)
+            os.replace(f, rejetees / f"{int(time.time())}-{secrets.token_hex(4)}")
+            print(f"demande ignorée : {f.name[:80]!r}", flush=True)
+            continue
+        f.unlink()
+        r = hermes(c, PYTHON_HERMES, "-c", DECIDER_MEMOIRE, maison, VERBES_MEMOIRE[decision], id_, check=False)
+        try:
+            sortie = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+        except ValueError:
+            sortie = {"ok": False, "message": (r.stderr or r.stdout).strip()[-300:]}
+        if sortie.get("ok"):
+            res = {"ok": True, "message": "Retenu." if decision == "retenir" else "Oublié."}
+        elif sortie.get("absent"):
+            res = {"ok": False, "message": "Ce souvenir n'est plus en attente."}
+        else:
+            res = {"ok": False, "message": "Hermes a refusé : " + str(sortie.get("message", ""))[-300:]}
+        print(f"souvenir {id_}, {decision} : {'fait' if res['ok'] else res['message']}", flush=True)
+        if NOM_DECISION.fullmatch(f.name) and resultats.is_dir():
+            _ecrire_resultat(resultats, f.name, res, uid, gid)
+
+
+# --- Boîte d'envoi du second cerveau (data/depot-cerveau, remplie par cerveau_deposer) ---
+
+NOM_DEPOT = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]{1,70}\.md$")
+
+
+def dossier_depot(profil: str) -> Path:
+    config_instance(profil)
+    return INSTANCES / profil / "data" / "depot-cerveau"
+
+
+def depot_lister(profil: str) -> None:
+    d = dossier_depot(profil)
+    for f in sorted(d.glob("*.md")) if d.is_dir() else []:
+        if NOM_DEPOT.match(f.name) and f.is_file():
+            print(f.name)
+
+
+def depot_lire(profil: str, nom: str) -> None:
+    if not NOM_DEPOT.match(nom):
+        raise SystemExit("nom de dépôt invalide")
+    f = dossier_depot(profil) / nom
+    if not f.is_file():
+        raise SystemExit("dépôt introuvable")
+    sys.stdout.buffer.write(f.read_bytes())
+
+
+def depot_envoye(profil: str, noms: list[str]) -> None:
+    """Range les dépôts récupérés dans envoyes/ (rien n'est supprimé)."""
+    d = dossier_depot(profil)
+    envoyes = d / "envoyes"
+    envoyes.mkdir(parents=True, exist_ok=True)
+    _chown(envoyes, *proprietaire(d))
+    for nom in noms:
+        if NOM_DEPOT.match(nom) and (d / nom).is_file():
+            os.replace(d / nom, envoyes / nom)
+            print(f"rangé : {nom}")
 
 
 def mot_de_passe(profil: str) -> None:
@@ -475,6 +876,33 @@ def verifier(profil: str) -> list:
         codes = r.stdout.split()
         note("API du profil joignable avec sa clé", codes[:1] == ["200"], " ".join(codes) or r.stderr[-120:])
         note("la clé du profil n'ouvre pas le profil default", codes[1:2] == ["401"], " ".join(codes))
+    if i["active"]:
+        r = sh(["systemctl", "is-active", f"{unite_memoire(profil)}.path"], check=False)
+        note("boutons Retenir / Oublier des souvenirs (unité systemd)", r.stdout.strip() == "active",
+             r.stdout.strip() or "absente")
+    if c.get("recherche", {}).get("perplexity"):
+        note("clé Perplexity saisie (outil recherche_web)", env.get("PERPLEXITY_API_KEY"),
+             "oui" if env.get("PERPLEXITY_API_KEY") else "à saisir (commande cle-perplexity)")
+    for p in c["projets"]:
+        dossier = dossier_cadre(p["cadre"])
+        soul = (dossier / "SOUL.md").read_text(encoding="utf-8") if (dossier / "SOUL.md").exists() else ""
+        note(f"projet {p['id']} : bloc « Ton supérieur » dans le SOUL du cadre", DEBUT_BLOC in soul and FIN_BLOC in soul)
+        cfg = (dossier / "config.yaml").read_text(encoding="utf-8", errors="replace") if (dossier / "config.yaml").exists() else ""
+        note(f"projet {p['id']} : serveur jarvis-maitre chez le cadre", re.search(r"^\s+jarvis-maitre:", cfg, re.M))
+        code = ("import urllib.request as u,os,sys\n"
+                "q=u.Request(sys.argv[1]+'/models',headers={'Authorization':'Bearer '+os.environ.get(sys.argv[2],'')})\n"
+                "try: print(u.urlopen(q,timeout=8).status)\n"
+                "except Exception as e: print(getattr(e,'code',0))")
+        api = f"http://{p['cadre']['conteneur']}:{p['cadre']['port_api']}/p/{p['cadre']['profil']}/v1"
+        r = sh(["docker", "exec", f"{profil}-services", "python", "-c", code, api, generer.cle_env(p["id"], "CLE")], check=False)
+        note(f"projet {p['id']} : API du cadre joignable avec sa clé", r.stdout.strip() == "200",
+             r.stdout.strip() or r.stderr[-120:])
+        r = hermes(c, "hermes", "-p", p["cadre"]["profil"], "mcp", "test", "jarvis-maitre", check=False) \
+            if p["cadre"]["conteneur"] == h["conteneur"] else None
+        if r is not None:
+            m = re.search(r"Tools discovered:\s*(\d+)", r.stdout)
+            note(f"projet {p['id']} : outils de rapport vus par le cadre", m and int(m.group(1)) >= 2,
+                 f"{m.group(1) if m else 0} outils")
     crons = hermes(c, "hermes", "-p", profil, "cron", "list", check=False).stdout
     for rt in generer.routines(c):
         note(f"routine {rt['nom']}", re.search(rf"Name:\s+{re.escape(rt['nom'])}\b", crons), rt["horaire"])
@@ -510,11 +938,16 @@ def statut(profil: str) -> dict:
          "web": sante(f"{profil}-web") if c["interface"]["active"] else "désactivée",
          "interface": f"https://{c['interface']['domaine']}" if c["interface"]["active"] else None,
          "second_cerveau": c["second_cerveau"]["chemin"] if c["second_cerveau"]["actif"] else None,
+         "perplexity": ("clé présente" if env.get("PERPLEXITY_API_KEY") else "clé à saisir")
+                       if c.get("recherche", {}).get("perplexity") else "désactivée",
+         "depot_cerveau_en_attente": len(list((inst / "data" / "depot-cerveau").glob("*.md")))
+                                     if c["second_cerveau"].get("depot") else None,
          "jeton_telegram_present": bool(penv.get("TELEGRAM_BOT_TOKEN")),
          "mot_de_passe_present": bool(env.get("JARVIS_PASSWORD_HASH")),
          "deux_facteurs": ("activée" if deux_facteurs_actifs(profil) else "à activer : " + c["interface"].get("deux_facteurs", "maintenant").replace("_", " "))
                           if c["interface"]["active"] else None,
          "voix": sante(f"{profil}-voix") if c["interface"]["active"] and c["interface"].get("voix_locale", True) else "désactivée",
+         "projets": [f"{p['nom']} (cadre {p['cadre']['profil']})" for p in c["projets"]],
          "sauvegardes": sorted(p.name for p in SAUVEGARDES.glob(f"*-{profil}.tgz"))[-5:] if SAUVEGARDES.exists() else []}
     print(json.dumps(s, ensure_ascii=False, indent=1))
     return s
@@ -524,8 +957,17 @@ def desinstaller(profil: str, profil_hermes: bool) -> None:
     c = config_instance(profil)
     etape("Sauvegarde")
     ok(str(sauvegarder(c)))
+    installes = lire_json(INSTANCES / profil / "projets-installes.json", {})
+    if installes:
+        etape("Agents cadres débranchés")
+        for pid in list(installes):
+            retirer_projet(pid, installes.pop(pid))
+            ok(f"{pid} : retiré")
+        ecrire_json(INSTANCES / profil / "projets-installes.json", installes, 0o600)
+        ok("Hermes devra redémarrer pour fermer l'API des cadres (redemarrer-hermes, après accord)")
     etape("Arrêt des conteneurs (données gardées dans " + str(INSTANCES / profil) + ")")
     subprocess.run(["docker", "compose", "down"], cwd=INSTANCES / profil, capture_output=True, timeout=300)
+    subprocess.run(["systemctl", "disable", "--now", f"{unite_memoire(profil)}.path"], capture_output=True, timeout=60)
     ok("arrêtés")
     if profil_hermes:
         etape(f"Suppression du profil Hermes « {profil} »")
@@ -556,6 +998,16 @@ def main(argv: list[str]) -> int:
             jeton_telegram(args[0])
         elif cmd == "mot-de-passe" and len(args) == 1:
             mot_de_passe(args[0])
+        elif cmd == "cle-perplexity" and len(args) == 1:
+            cle_perplexity(args[0])
+        elif cmd == "decisions-memoire" and len(args) == 1:
+            decisions_memoire(args[0])
+        elif cmd == "depot-lister" and len(args) == 1:
+            depot_lister(args[0])
+        elif cmd == "depot-lire" and len(args) == 2:
+            depot_lire(args[0], args[1])
+        elif cmd == "depot-envoye" and len(args) >= 2:
+            depot_envoye(args[0], args[1:])
         elif cmd == "deux-facteurs-couper" and len(args) == 1:
             deux_facteurs_couper(args[0])
         elif cmd == "verifier" and len(args) == 1:
@@ -563,6 +1015,8 @@ def main(argv: list[str]) -> int:
             return 0 if all(r["ok"] for r in res) else 1
         elif cmd == "statut" and len(args) == 1:
             statut(args[0])
+        elif cmd == "projets" and len(args) == 1:
+            projets(args[0])
         elif cmd == "desinstaller" and args:
             desinstaller(args[0], "--profil-hermes" in args[1:])
         else:

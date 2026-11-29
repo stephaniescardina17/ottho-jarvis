@@ -23,6 +23,8 @@ Source unique de l'installation d'un Jarvis. Le questionnaire du skill `installe
 | `ville` | objet `{nom, lat, lon, fuseau}` | Paris | Météo et fuseau horaire. |
 | `second_cerveau.actif` | booléen | `false` | Branche un dossier de notes en lecture seule. |
 | `second_cerveau.chemin` | chemin sur le VPS | — | Dossier monté en lecture seule (ex. `/srv/second-cerveau/savoir`). Rien d'autre n'est lisible. |
+| `second_cerveau.depot` | booléen | `false` | Boîte d'envoi : après une recherche et avec l'accord de la personne, l'assistant dépose une page `.md` dans `data/depot-cerveau/` sur le VPS (outil `cerveau_deposer`, jamais dans le cerveau lui-même). L'ordinateur la récupère avec `jarvis.sh recuperer-depot DOSSIER` (par exemple le dossier `raw/` du cerveau), puis elle est ingérée comme toute source. |
+| `recherche.perplexity` | booléen | `false` | Recherche web par Perplexity (outil `recherche_web`, rapide ou approfondie). La clé API se saisit à part : `jarvis.sh cmd cle-perplexity PROFIL`, jamais dans ce fichier. Payant à la requête chez Perplexity. |
 | `brief.heure` | `HH:MM` | `07:30` | Heure du brief du matin. |
 | `brief.rubriques` | liste `{id, titre, actif, consigne?}` | météo, rappels, tâches, actu IA | Rubriques du brief ; une rubrique ajoutée par la personne porte sa `consigne` (ce que l'assistant doit chercher). |
 | `point_du_soir.actif` | booléen | `true` | Routine du soir : bilan des tâches et tâches de demain. |
@@ -39,3 +41,11 @@ Source unique de l'installation d'un Jarvis. Le questionnaire du skill `installe
 | `hermes.donnees` | chemin sur le VPS | détecté | Dossier monté sur `/opt/data` dans le conteneur. |
 | `hermes.profil` | texte | `jarvis` | Nom du profil Hermes (minuscules, sans espace). |
 | `hermes.port_api` | entier | `8642` | Port de l'API Hermes dans le conteneur. |
+| `projets` | liste d'objets | `[]` | Projets pilotés par l'assistant, agent maître au-dessus de leurs agents cadres : onglet Projets de l'interface, directives, rapports, rubrique « Projets » du brief. Voir [la conception](maitre-cadres.md). |
+| `projets[].id` | texte | — | Identifiant court (minuscules, chiffres, `_`). |
+| `projets[].nom`, `description` | texte | l'identifiant | Affichés dans l'interface et dans la personnalité. |
+| `projets[].actif` | booléen | `true` | `false` : retiré à la prochaine installation, comme si l'entrée était supprimée. |
+| `projets[].cadre.profil` | texte | — | Profil Hermes de l'agent cadre. `conteneur`, `donnees`, `reseau`, `port_api` : seulement pour un cadre dans une autre cellule (défaut : ceux de `hermes`). |
+| `projets[].etat.mcp` | adresse interne | — | Serveur MCP du projet sur le réseau Docker (`http://conteneur:port/chemin`), qui expose `etat_projet`. |
+| `projets[].etat.jeton_cadre` | nom de variable | — | Variable du `.env` du cadre qui contient le jeton de ce serveur ; la valeur est recopiée côté serveur, jamais affichée. |
+| `projets[].etat.outil`, `action` | texte | `etat_projet`, `action_projet` | Noms des outils du projet, s'ils diffèrent. |

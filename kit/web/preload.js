@@ -36,8 +36,19 @@
     return Math.min(100, p);
   };
 
+  // Sous la barre : profil, Hermes, Telegram. app.js dit « ok » ou « warn » dès qu'il sait ;
+  // ce qui n'a pas répondu à 100 % passe en « non vérifié ».
+  const ETATS = { ok: "prêt", warn: "injoignable", inconnu: "non vérifié" };
+  const service = (nom, etat) => {
+    const li = document.querySelector(`#pl-etapes [data-e="${nom}"]`);
+    if (!li) return;
+    li.dataset.etat = etat === "inconnu" ? "warn" : etat;
+    li.querySelector(".etat").textContent = nom === "profil" && etat === "warn" ? "non lu" : ETATS[etat] || "";
+  };
+
   window.__chargement = {
     etape(nom) { fait[nom] = true; if (nom === "three") fracThree = 1; },
+    service,
     quandFini(cb) { fin = cb; },
   };
 
@@ -73,7 +84,8 @@
       const f = fin;
       fin = null;
       sons?.("complet");
-      setTimeout(f, 220);      // laisser voir 100 % un instant
+      document.querySelectorAll('#pl-etapes [data-etat="attente"]').forEach((li) => service(li.dataset.e, "inconnu"));
+      setTimeout(f, 420);      // laisser voir 100 % et les trois coches un instant
       return;
     }
     requestAnimationFrame(boucle);
@@ -82,7 +94,11 @@
 
   // si l'onglet est ralenti (arrière-plan), on termine sans attendre l'image suivante
   setInterval(() => {
-    if (cible() >= 100 && fin) { affiche = 100; const f = fin; fin = null; f(); }
+    if (cible() >= 100 && fin) {
+      affiche = 100; const f = fin; fin = null;
+      document.querySelectorAll('#pl-etapes [data-etat="attente"]').forEach((li) => service(li.dataset.e, "inconnu"));
+      f();
+    }
   }, 700);
 
   // filet de sécurité : jamais bloqué plus de 15 s
